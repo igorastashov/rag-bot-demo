@@ -1,0 +1,118 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
+import logging
+from pathlib import Path
+
+from .config import get_settings
+from .document_text import DocumentError, extract_document
+from .pdf_ingestion import chunk_spans
+from .office_preview import preview_pdf
+from .vector_store import add_documents, get_collection
+from . import passages
+
+
+logger = logging.getLogger(__name__)
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+PASTED_TEXT_NAME = "Вставленный текст"
+
+
+@dataclass(frozen=True)
+class Document:
+    id: str
+    name: str
+    pages: int | None
+    ocr_pages: int
+    chunks: int
+
+
+def _session_folder(session_id: str) -> Path:
+    return get_settings().pdf_storage_root.parent / "documents" / session_id
+
+
+def list_documents(session_id: str) -> list[Document]:
+    manifests = _session_folder(session_id).glob("*/document.json")
+    return [
+        Document(**json.loads(path.read_text(encoding="utf-8")))
+        for path in sorted(manifests, key=lambda item: item.stat().st_mtime_ns)
+    ]
+
+
+def graph_documents(session_id: str, document_ids=None) -> list[tuple[str, str, str]]:
+    folder = _session_folder(session_id)
+    return [
+        (document.id, document.name, (folder / document.id / "extracted.txt").read_text(encoding="utf-8"))
+        for document in list_documents(session_id)
+        if document_ids is None or document.id in document_ids
+    ]
+
+
+def ingest_document(session_id: str, data: bytes, name: str = PASTED_TEXT_NAME, progress=None) -> Document:
+    if not data:
+        raise DocumentError("Добавьте файл или текст.")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise DocumentError("Файл превышает 200 МБ.")
+    name = name.replace("\\", "/").rsplit("/", 1)[-1].strip()[:255] or PASTED_TEXT_NAME
+    digest = sha256(name.encode("utf-8") + b"\0" + data).hexdigest()
+    folder = _session_folder(session_id) / digest
+    manifest = folder / "document.json"
+    if manifest.is_file():
+        return Document(**json.loads(manifest.read_text(encoding="utf-8")))
+
+    try:
+        preview = preview_pdf(data, name)
+    except DocumentError:
+        logger.warning("Office pagination unavailable, retaining text extraction")
+        preview = None
+    extracted = extract_document(preview or data, "preview.pdf" if preview else name, progress)
+    chunks = []
+    metadata = []
+    rows = []
+    base = 0
+    for part in extracted.parts:
+        for start, stop in chunk_spans(part.text):
+            text = part.text[start:stop]
+            rows.append((text, digest, len(chunks), part.page, base + start, base + start + len(text)))
+            item = {
+                "original_name": name,
+                "session_id": session_id,
+                "document_id": digest,
+                "chunk_index": len(chunks),
+            }
+            if part.page is not None:
+                item["page"] = part.page
+            metadata.append(item)
+            chunks.append(text)
+        base += len(part.text) + 2
+
+    document = Document(digest, name, extracted.pages, extracted.ocr_pages, len(chunks))
+    ids = [f"{session_id}:{digest}:{index}" for index in range(len(chunks))]
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "original").write_bytes(data)
+    if preview:
+        (folder / "preview.pdf").write_bytes(preview)
+    (folder / "extracted.txt").write_text("\n\n".join(part.text for part in extracted.parts), encoding="utf-8")
+    pending_manifest = folder / "document.pending"
+    pending_manifest.write_text(json.dumps(asdict(document), ensure_ascii=False), encoding="utf-8")
+    try:
+        if progress:
+            progress("index", 0, len(chunks))
+        for start in range(0, len(chunks), 16):
+            end = min(start + 16, len(chunks))
+            add_documents(chunks[start:end], metadata[start:end], session_id, ids=ids[start:end])
+            if progress:
+                progress("index", end, len(chunks))
+        passages.publish(session_id, digest, rows)
+        pending_manifest.replace(manifest)
+    except Exception:
+        try:
+            collection = get_collection(session_id)
+            collection.delete(where={"$and": [{"session_id": session_id}, {"document_id": digest}]})
+        except Exception:
+            logger.exception("Failed to remove partial index for %s", digest)
+        for path in (pending_manifest, folder / "original", folder / "extracted.txt", folder / "preview.pdf"):
+            path.unlink(missing_ok=True)
+        raise
+    return document

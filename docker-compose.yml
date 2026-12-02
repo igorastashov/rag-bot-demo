@@ -1,43 +1,35 @@
-version: "3.9"
-
 services:
+  analysis:
+    build: ./sandbox
+    image: drop-rag-python:analysis
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 32
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=32m"]
+    volumes:
+      - analysis-ipc:/ipc
   app:
-    build: .
-    image: drop-rag-app
+    depends_on: [analysis]
+    build:
+      context: .
+      args:
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+    image: drop-rag-react:local
     ports:
-      - "8501:8501"
+      - "${DROP_RAG_BIND:-127.0.0.1}:${DROP_RAG_PORT:-8504}:8501"
     env_file:
       - .env
+    environment:
+      RAG_SCOPE: session
+      EMBEDDER_DEVICE: ${DROP_RAG_EMBEDDER_DEVICE:-cpu}
     volumes:
       - ./data:/app/data
-      - ./models:/app/models
+      - ./models:/app/models:ro
+      - analysis-ipc:/ipc:ro
 
-    # devices:
-
-    # - "/dev/nvidia0:/dev/nvidia0"
-
-    # - "/dev/nvidiactl:/dev/nvidiactl"
-
-    # - "/dev/nvidia-uvm:/dev/nvidia-uvm"
-
-
-
-    # runtime: nvidia
-
-
-
-    deploy:
-
-      resources:
-
-        reservations:
-
-          devices:
-
-            - driver: nvidia
-
-              count: all
-
-              capabilities: [gpu]
-
-
+volumes:
+  analysis-ipc:

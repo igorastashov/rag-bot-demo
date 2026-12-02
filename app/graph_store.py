@@ -5,7 +5,7 @@ from typing import Iterable, List, Tuple, Optional
 import logging
 
 from neo4j import GraphDatabase, Session
-from pyvis.network import Network
+from .graph_view import render as render_graph
 
 from .config import get_settings
 from .llm_client import chat as llm_chat
@@ -48,7 +48,8 @@ GRAPH_SYSTEM_PROMPT = (
     "Return the result as a single valid JSON object with two arrays: "
     "'nodes' and 'edges'.\n"
     "Each node: {\"id\": string, \"label\": string}.\n"
-    "Each edge: {\"source\": string, \"target\": string, \"type\": string}.\n"
+    "Each edge: {\"source\": string, \"target\": string, \"type\": string, \"document\": document ID, "
+    "\"quote\": exact supporting sentence copied from that document}. Describe relationships in the source language.\n"
     "Do not output any text before or after the JSON object. "
     "Use only double quotes for strings and do not use comments or trailing "
     "commas.\n"
@@ -260,28 +261,13 @@ def _build_pyvis_html(nodes, edges) -> str:
     """
     Build an interactive HTML graph using pyvis from nodes and edges.
     """
-    net = Network(height="600px", width="100%", directed=True)
-    net.barnes_hut()
-
-    for node in nodes:
-        node_id = node.get("id")
-        label = node.get("label", node_id)
-        title = label
-        net.add_node(node_id, label=label, title=title)
-
-    for edge in edges:
-        source = edge.get("source")
-        target = edge.get("target")
-        etype = edge.get("type", "")
-        net.add_edge(source, target, label=etype, title=etype)
-
-    # Возвращаем HTML как строку, без сохранения на диск.
-    return net.generate_html()
+    return render_graph(nodes, edges)
 
 
 def build_graph_for_session(
     session_id: str,
     pdf_chunks: Iterable[str],
+    *, history=None, export=None,
 ) -> Tuple[str, Optional[str]]:
     """
     Build or update a simple knowledge graph in Neo4j for the given session.
@@ -290,7 +276,7 @@ def build_graph_for_session(
       - summary_text — короткий текст для показа в чате,
       - graph_html — HTML‑код интерактивного графа (для st.components.html)
     """
-    history_text = _session_history_to_text(session_id)
+    history_text = _session_history_to_text(session_id) if history is None else history
     pdf_text = _combine_pdf_texts(pdf_chunks)
 
     prompt = _build_graph_prompt(history_text, pdf_text)
@@ -337,6 +323,8 @@ def build_graph_for_session(
             with driver.session() as session:
                 _upsert_graph(session, session_id, nodes, edges)
 
+        if export:
+            return f"Сущностей: {len(nodes)} · Связей: {len(edges)}", export(nodes,edges,{})
         graph_html: Optional[str] = None
         try:
             graph_html = _build_pyvis_html(nodes, edges)
@@ -357,6 +345,8 @@ def build_graph_for_session(
         with driver.session() as session:
             _upsert_graph(session, session_id, nodes, edges)
 
+    if export:
+        return f"Сущностей: {len(nodes)} · Связей: {len(edges)}", export(nodes,edges,{})
     # Пытаемся построить интерактивный граф для отображения в UI.
     graph_html: Optional[str] = None
     try:

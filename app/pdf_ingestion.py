@@ -73,22 +73,27 @@ def _extract_text_from_pdf_bytes(raw_bytes: bytes) -> Tuple[str, int]:
     return "\n\n".join(text_chunks), page_count
 
 
-def _simple_chunk_text(
+CHUNK_SIZE = 2000
+CHUNK_OVERLAP = 200
+
+
+def chunk_spans(
     text: str,
-    max_chars: int = 2000,
-    overlap: int = 200,
-) -> List[str]:
+    max_chars: int = CHUNK_SIZE,
+    overlap: int = CHUNK_OVERLAP,
+):
     """
     Simple character-based chunking for initial implementation.
     """
-    chunks: List[str] = []
     start = 0
     n = len(text)
     while start < n:
         end = min(start + max_chars, n)
-        chunk = text[start:end].strip()
+        raw = text[start:end]
+        chunk = raw.strip()
         if chunk:
-            chunks.append(chunk)
+            left = start + len(raw) - len(raw.lstrip())
+            yield left, left + len(chunk)
         # Если дошли до конца текста, выходим, чтобы не попасть в бесконечный цикл.
         if end >= n:
             break
@@ -98,7 +103,10 @@ def _simple_chunk_text(
         if new_start <= start:
             break
         start = new_start
-    return chunks
+
+
+def _simple_chunk_text(text: str, max_chars: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> List[str]:
+    return [text[a:b] for a, b in chunk_spans(text, max_chars, overlap)]
 
 
 def ingest_uploaded_pdfs(

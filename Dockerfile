@@ -1,51 +1,31 @@
-FROM nvidia/cuda:12.8.1-base-ubuntu22.04
+# syntax=docker/dockerfile:1
+ARG PYTHON_BASE=python:3.12-slim
 
-# Базовые переменные окружения
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    STREAMLIT_SERVER_PORT=8501 \
-    STREAMLIT_SERVER_ADDRESS=0.0.0.0 \
-    APP_HOME=/app
-
-WORKDIR $APP_HOME
-
-# Устанавливаем Python 3.10, pip и системные зависимости
+FROM ${PYTHON_BASE} AS runtime
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 \
+    TOKENIZERS_PARALLELISM=false OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3.10 \
-    python3-pip \
-    build-essential \
-    libpq-dev \
-    curl \
-    libglib2.0-0 \
-    libgl1-mesa-glx \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* \
-    && ln -s /usr/bin/python3 /usr/bin/python
+    antiword tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng libreoffice-writer fonts-liberation fonts-crosextra-carlito \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/root/.cache/pip python -m pip install \
+    --disable-pip-version-check --index-url "$TORCH_INDEX_URL" torch==2.8.0
+COPY requirements.txt ./
+RUN --mount=type=cache,target=/root/.cache/pip SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGR_AGENT_CORE=0.7.1+g1775f8b \
+    python -m pip install --disable-pip-version-check -r requirements.txt
 
-# Обновляем pip
-RUN python -m pip install --no-cache-dir --upgrade pip
+FROM node:22-alpine AS frontend
+WORKDIR /web
+COPY ui/package.json ui/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+COPY ui/index.html ui/vite.config.js ./
+COPY ui/src ./src
+RUN npm run build
 
-# Сначала копируем только зависимости и локальные wheel-файлы, чтобы лучше использовать Docker cache
-COPY requirements.txt ./requirements.txt
-COPY local_packages ./local_packages
-
-# Устанавливаем torch/torchvision из локальных wheel-файлов (Linux, CUDA 12.8),
-# затем остальные зависимости из requirements.txt
-RUN python -m pip install --no-cache-dir --no-deps \
-    ./local_packages/torch-2.8.0+cu128-cp310-cp310-manylinux_2_28_x86_64.whl \
-    ./local_packages/torchvision-0.23.0+cu128-cp310-cp310-manylinux_2_28_x86_64.whl \
-    && python -m pip install --no-cache-dir -r requirements.txt
-
-# Копируем остальной код приложения (включая sample_prj/LightRAG и модели, если есть)
-COPY . .
-
-# Папки с данными и моделями — отдельные тома по желанию
-VOLUME ["/app/data"]
-VOLUME ["/app/models"]
-
-# Порт Streamlit
+FROM runtime
+COPY app ./app
+COPY --from=frontend /web/dist ./ui/dist
 EXPOSE 8501
-
-# По умолчанию запускаем Streamlit UI
-CMD ["streamlit", "run", "ui/app.py"]
+HEALTHCHECK --start-period=20s CMD ["python", "-c", "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:8501/api/health', timeout=5).status == 200"]
+CMD ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8501"]

@@ -1,4 +1,5 @@
 from typing import List
+from threading import Lock
 
 from sentence_transformers import SentenceTransformer
 
@@ -7,15 +8,17 @@ from .config import get_settings
 
 _settings = get_settings()
 _model: SentenceTransformer | None = None
+_model_lock = Lock()
 
 
 def _get_model() -> SentenceTransformer:
     global _model
-    if _model is None:
-        _model = SentenceTransformer(
-            str(_settings.embedder_model_path),
-            device=_settings.embedder_device,
-        )
+    with _model_lock:
+        if _model is None:
+            _model = SentenceTransformer(
+                str(_settings.embedder_model_path),
+                device=_settings.embedder_device,
+            )
     return _model
 
 

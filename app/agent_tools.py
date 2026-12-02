@@ -1,0 +1,190 @@
+"""Structured choices for the document agent and a citation-bound decimal calculator."""
+from decimal import Decimal, DivisionByZero, InvalidOperation, localcontext
+from functools import lru_cache
+import operator
+import re
+from typing import ClassVar, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+from sgr_agent_core.next_step_tool import NextStepToolsBuilder
+
+from .page_evidence import Region
+
+
+class Schema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Search(Schema):
+    """Find document passages using semantic and lexical retrieval."""
+    tool_name: ClassVar[str] = "search"
+    query: str = Field(min_length=1, max_length=700)
+
+
+class ReadPage(Schema):
+    """Read pixels and extract text from the specified original page or region."""
+    tool_name: ClassVar[str] = "read_page"
+    document: str = Field(description="Document alias D1, D2 etc.")
+    page: int = Field(ge=1)
+    region: Region
+    focus: str = Field(min_length=1, max_length=700)
+
+
+class Operand(Schema):
+    ref: str = Field(description="S1 etc for a source, C1 etc for prior result, Q for a number in the user's question")
+    quote: str = Field(min_length=1, max_length=320, description="Exact short quote with the operand as printed")
+    value: str = Field(description="Exact printed numeric token, including grouping, sign or parentheses")
+
+
+class Calculate(Schema):
+    """Compute from two source-linked operands. percent computes 100 * left / right."""
+    tool_name: ClassVar[str] = "calculate"
+    operation: Literal["add", "subtract", "multiply", "divide", "percent"]
+    left: Operand
+    right: Operand
+    unit: str = Field(max_length=80, description="Unit of the result or %")
+
+
+class DataPoint(Operand):
+    label: str = Field(min_length=1, max_length=80, description="Category or reporting period for this value")
+
+
+class PythonAnalysis(Schema):
+    """Run local numerical Python over a cited series and optionally plot its result."""
+    tool_name: ClassVar[str] = "python_analysis"
+    points: list[DataPoint] = Field(min_length=1, max_length=32)
+    code: str = Field(min_length=1, max_length=1400, description="Python assigning result from values in point order. No imports. Use result = values for a plot of source values.")
+    chart: Literal["none", "bar", "line"]
+    title: str = Field(min_length=1, max_length=120)
+    unit: str = Field(max_length=60)
+
+
+class PlannedTask(Schema):
+    task: str = Field(min_length=1, max_length=180)
+    tool: Literal["search", "read_page", "calculate", "python_analysis", "finish"]
+
+
+class Plan(Schema):
+    goal: str = Field(min_length=1, max_length=260, description="User-visible deliverable in Russian")
+    review: Literal["initial", "ok", "feedback"]
+    change: Literal["initial", "continue", "shorten", "extend", "replace"] = Field(description="How the remaining plan changed after the observation. Simply completing a planned step means continue.")
+    finding: str = Field(max_length=280, description="Short observable result of the previous tool, or missing evidence. Empty on the first step.")
+    remaining: list[PlannedTask] = Field(min_length=1, max_length=5, description="Ordered tasks in Russian and intended tools. The first task uses the tool selected in function.")
+
+
+class Verdict(Schema):
+    decision: Literal["ok", "feedback"]
+    finding: str = Field(min_length=1, max_length=300)
+
+
+class QuestionScope(Schema):
+    is_follow_up: bool = Field(description="True only if the latest message depends on a subject or condition in the dialogue.")
+    question: str = Field(min_length=1, max_length=1200, description="Standalone user question. Preserve the referenced subject and all unchanged conditions.")
+
+
+class Fact(Schema):
+    subject: str = Field(min_length=1, max_length=100)
+    relation: str = Field(min_length=1, max_length=100)
+    object: str = Field(min_length=1, max_length=120)
+    source: int = Field(ge=1, description="Source number supporting this relation")
+
+
+class EvidenceMark(Schema):
+    source: int = Field(ge=1)
+    quote: str = Field(min_length=1, max_length=260, description="Exact consecutive words or table cells on the page. One short quote for each decisive row or diagram label.")
+
+
+class Finish(Schema):
+    """Deliver a cited answer, an explicit lack of evidence, or a clarifying question."""
+    tool_name: ClassVar[str] = "finish"
+    answer: str = Field(min_length=1, max_length=9500)
+    facts: list[Fact] = Field(max_length=4, description="Up to four cited subject-relation-object triples from the answer. Empty if insufficient evidence.")
+    marks: list[EvidenceMark] = Field(max_length=12, description="Precise source phrases or cells to highlight on original pages.")
+
+
+@lru_cache(maxsize=12)
+def choice_schema(available):
+    return NextStepToolsBuilder.build_NextStepTools(list(available), base_reasoning_cls=Plan)
+
+
+def compact(s):
+    return " ".join(s.replace("−", "-").split()).casefold()
+
+
+def numeric(token):
+    raw = compact(token)
+    accounting = raw.startswith("(") and raw.endswith(")")
+    if accounting:
+        raw = raw[1:-1].strip()
+    raw = re.sub(r"^([+-])\s+", r"\1", raw)
+    if not re.fullmatch(r"[+-]?(?:\d{1,3}(?:[ ,]\d{3})+|\d+)(?:[.,]\d+)?", raw) or len(raw) > 35:
+        raise ValueError("Число не распознано. Скопируйте его из строки источника.")
+    raw = raw.replace(" ", "")
+    if ("," in raw and "." in raw) or raw.count(",") > 1:
+        raw = raw.replace(",", "")
+    elif "," in raw:
+        # For one comma and three digits the document locale is ambiguous.
+        if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+", raw):
+            raise ValueError("Неоднозначный разделитель тысяч. Используйте строку с однозначной записью числа.")
+        raw = raw.replace(",", ".")
+    return Decimal(("-" if accounting else "") + raw)
+
+
+def _operand(op, sources, calculations, question):
+    if op.ref == "Q":
+        body = question
+    elif op.ref in calculations:
+        body = calculations[op.ref]["value"]
+        if compact(op.value) != compact(body):
+            raise ValueError("Число не совпадает с результатом предыдущего расчёта")
+    elif re.fullmatch(r"S[1-9]\d*", op.ref) and int(op.ref[1:]) <= len(sources):
+        src = sources[int(op.ref[1:]) - 1]
+        body = src.get("layout", src["text"])
+    else:
+        raise ValueError("Неизвестная ссылка на операнд")
+    target = numeric(op.value)
+    pattern = r"(?<![\d.,])(?:\([+-]?\d[\d\u00a0\u202f ,.]*(?:\d)?\)|[+−-]?(?:\d{1,3}(?:[ \u00a0\u202f]\d{3}(?!\d))+|\d+)(?:[,.]\d+)?)"
+    matches = []
+    for m in re.finditer(pattern, body):
+        try:
+            if numeric(m[0]) == target:
+                matches.append(m)
+        except ValueError:
+            continue
+    exact = []
+    for m in matches:
+        start = body.rfind("\n", 0, m.start()) + 1
+        end = body.find("\n", m.end())
+        line = body[start:end if end >= 0 else len(body)].strip()
+        if compact(op.quote) in compact(line):
+            exact.append((m, line))
+    if exact:
+        m, line = exact[0]
+    elif len(matches) == 1:
+        m = matches[0]
+        line = body[m.start():m.end()]
+    else:
+        raise ValueError(f"Значение {op.value} в {op.ref} отсутствует либо неоднозначно. Выберите строку из текста/OCR.")
+    return target, {"ref": op.ref, "value": m[0], "quote": line[:320] if len(line) <= 320 else m[0]}
+
+
+def calculate(action, sources, calculations, question):
+    if not any(op.ref.startswith(("S", "C")) for op in (action.left, action.right)):
+        raise ValueError("Укажите источник из документа хотя бы для одного операнда")
+    (left, left_ref), (right, right_ref) = [_operand(op, sources, calculations, question) for op in (action.left, action.right)]
+    operation, symbol = {"add": (operator.add, "+"), "subtract": (operator.sub, "−"),
+                         "multiply": (operator.mul, "×"), "divide": (operator.truediv, "÷"),
+                         "percent": (lambda a, b: a * 100 / b, "÷")}[action.operation]
+    try:
+        with localcontext() as ctx:
+            ctx.prec = 32
+            result = operation(left, right)
+    except (DivisionByZero, InvalidOperation, ZeroDivisionError) as exc:
+        raise ValueError("Расчёт не определён для этих операндов") from exc
+    value = format(result, "f")
+    if "." in value:
+        value = value.rstrip("0").rstrip(".")
+    suffix = " × 100" if action.operation == "percent" else ""
+    return {"value": value, "unit": action.unit,
+            "expression": f"{left} {symbol} {right}{suffix} = {value} {action.unit}".strip(),
+            "operands": [left_ref, right_ref]}
