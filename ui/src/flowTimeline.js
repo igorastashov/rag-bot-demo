@@ -17,6 +17,13 @@ export function timeline(steps, live) {
   let search;
   for (const step of steps) {
     if (step.id === 'context') continue;
+    if (step.id === 'dialogue') {
+      const question = rows.find(r=>r.step.id==='question');
+      if (question) {
+        question.dialogue = step;
+        continue;
+      }
+    }
     if (step.parent || searchStage.test(step.id)) {
       let owner = step.parent ? rows.find(r => r.step.id === step.parent) : search;
       if (!owner) {

@@ -3,6 +3,10 @@ import { timeline } from './flowTimeline';
 
 const seconds = ms => ms == null ? '' : (ms < 100 ? '< 0,1' : (ms/1000).toLocaleString('ru', {maximumFractionDigits:1})) + ' с';
 const tools = {search:'Поиск',read_page:'Оригинал',calculate:'Калькулятор',python_analysis:'Python',finish:'Проверка ответа'};
+const toolUses = {search:'найти фрагменты',read_page:'прочитать страницу',calculate:'сосчитать по двум значениям',
+  python_analysis:'обработать ряд или построить график',finish:'сверить ответ с источниками'};
+const pythonPhases = {writing:'Модель пишет код',inputs:'Проверяем числа по источникам',running:'Код передан в песочницу',
+  done:'Выполнено в песочнице',error:'Попытка не удалась'};
 
 function TaskList({items}) {
   return <ol>{items.map((item,i)=><li key={i}>{typeof item === 'string' ? item :
@@ -71,23 +75,39 @@ function RowDetails({ row, steps, renderDetails }) {
   const s = row.step;
   const data = s.queries?.length || s.hits?.length || s.calculation || s.analysis || s.groups?.length;
   const context = steps.find(item=>item.id==='context');
+  const python = row.review?.python_phase==='writing' ? row.review : s;
+  const retry = python.retry_of && steps.find(item=>item.id===python.retry_of);
+  const available = s.available || row.review?.available;
+  const clarified = row.dialogue?.status==='done' && row.dialogue.outcome!=='fallback' &&
+    row.dialogue.detail!=='Использованы исходная формулировка и история беседы' &&
+    (row.dialogue.follow_up ?? true) && row.dialogue.detail!==s.queries?.[0] && row.dialogue.detail;
   return <div className="flow-panel" role="region" aria-label="Подробности шага" tabIndex={0}>
     <div key={row.key} className="flow-detail-content">
       <header><strong>{s.title}</strong><small>{seconds(s.ms)}</small></header>
       {['superseded','planned'].includes(s.status) ? <>
-        <small>{s.status==='superseded' ? 'Прежний план · шаг не выполнялся' : 'В плане'}</small>
+        <small>{s.status==='superseded' ? 'Шаг не выполнялся' : 'В плане'}</small>
         <p>{row.task}</p>
       </> : <>
       {row.task && row.task !== s.detail && <p className="step-task">{row.task}</p>}
-      {row.kind==='plan' && s.remaining ?
+      {s.id==='question' ? <><p>{s.queries?.[0]}</p>
+        {clarified && <p><small>С учётом беседы</small><br/>{clarified}</p>}</> :
+        row.kind==='plan' && s.remaining ?
         <TaskList items={s.remaining}/> :
         <p>{s.detail || (row.kind==='plan' ? 'Агент выбирает инструменты и порядок работы.' : s.status === 'active' ? 'Выполняется запрос.' : '')}</p>}
       {s.outcome === 'error' && <small className="correction">Требуется исправление</small>}
       {row.review?.finding && <p className="flow-review"><strong>{row.review.verdict === 'feedback' ? 'Что исправить' : 'Оценка шага'}</strong> {row.review.finding}</p>}
-      {row.review?.status==='active' && <p>Агент сверяет результат с целью и выбирает следующий шаг.</p>}
+      {row.review?.status==='active' && !row.review.python_phase && <p>Агент сверяет результат с целью и выбирает следующий шаг.</p>}
+      {(python.code || python.analysis?.code) && <section className="python-run" aria-label="Код Python">
+        <small>{pythonPhases[python.python_phase] || 'Выполнено в песочнице'}</small>
+        <pre><code>{python.code || python.analysis.code}</code></pre>
+        {python.analysis?.values && <p>{python.analysis.values.join(' · ')} {python.analysis.unit}</p>}
+        {retry && <details><summary>Предыдущая попытка</summary><p>{retry.detail}</p><pre>{retry.code}</pre></details>}
+      </section>}
+      {available?.length>0 && <details className="flow-detail"><summary>Доступные инструменты</summary>
+        <ul>{available.map(name=><li key={name}>{tools[name]} — {toolUses[name]}</li>)}</ul></details>}
       {row.children.length > 0 && <details className="flow-detail"><summary>Этапы поиска</summary>
         <SearchFlow steps={row.children} renderDetails={renderDetails} /></details>}
-      {data ? <details className="flow-detail"><summary>{s.analysis?'Код и данные':s.action==='search'?'Результат поиска':'Данные шага'}</summary>{renderDetails(s)}</details> : null}
+      {(data || s.inputs?.length) && s.id!=='question' ? <details className="flow-detail"><summary>{s.analysis || s.inputs?'Исходные данные':s.action==='search'?'Результат поиска':'Данные шага'}</summary>{renderDetails(s)}</details> : null}
       {['answer','finish'].includes(s.action || s.id) && context && <details className="flow-detail"><summary>{context.title}</summary>{renderDetails(context)}</details>}
       {row.unfinished?.length > 0 && <details className="flow-detail"><summary>Невыполненные пункты</summary><TaskList items={row.unfinished.map(r=>r.task)}/></details>}
       </>}
@@ -160,7 +180,7 @@ function FlowRail({rows, running, selected, onSelect}) {
       {node(row,{gridColumn:split?'1':'1 / -1',gridRow:y+' / '+(trunk[i+1]?.y || y+1)},
         (i<trunk.length-1?'linked ':'')+(branches.length?'junction':''))}
       {branches.map(branch=><React.Fragment key={branch.key}>
-        <li className="branch-caption" style={{gridColumn:2,gridRow:branch.start}}>Прежний план</li>
+        <li className="branch-caption" style={{gridColumn:2,gridRow:branch.start}}>Отменённые шаги</li>
         {branch.rows.map((former,j)=>node(former,{gridColumn:2,gridRow:branch.start+j+1},
           'former'+(j<branch.rows.length-1?' linked':'')))}
       </React.Fragment>)}
@@ -175,13 +195,13 @@ export function FlowView({ steps = [], live, renderDetails }) {
   const rows = timeline(steps, live);
   const plans = steps.filter(s=>s.remaining);
   const active = live && steps.filter(s=>s.status==='active').at(-1);
-  const running = active && rows.find(r=>r.step.id===active.id || r.review?.id===active.id ||
+  const running = active && rows.find(r=>r.step.id===active.id || r.review?.id===active.id || r.dialogue?.id===active.id ||
     r.children.some(c=>c.id===active.id));
   const selected = rows.find(r=>r.key===pinned) ||
     rows.flatMap(r=>(r.formerBranches || []).flatMap(b=>b.rows)).find(r=>r.key===pinned) ||
     running || rows.filter(r=>r.step.status!=='planned').at(-1);
   const finished = steps.find(s=>s.id==='answer');
-  const activeTitle = active && /(?:^|-)vectors$/.test(active.id) ? 'По смыслу' : active?.title;
+  const activeTitle = pythonPhases[active?.python_phase] || (active && /(?:^|-)vectors$/.test(active.id) ? 'По смыслу' : active?.title);
   const status = live ? (activeTitle || (finished ? 'Сохраняем ответ' : rows.length ? 'Продолжаем работу' : 'Принимаем вопрос')) :
     (finished?.outcome==='partial' ? 'Завершено с ограничениями' : 'Завершено');
   return <section className={'trace'+(live?' live':'')} aria-label="Ход поиска">

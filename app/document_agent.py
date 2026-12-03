@@ -4,7 +4,11 @@ import logging
 import re
 from time import monotonic
 
-from .agent_tools import Calculate, Finish, ReadPage, Search, PythonAnalysis, QuestionScope, Verdict, calculate, choice_schema
+from httpx import TransportError
+from openai import APIConnectionError
+from pydantic import ValidationError
+
+from .agent_tools import Calculate, Finish, ReadPage, Search, PythonAnalysis, QuestionScope, Verdict, calculate, choice_schema, operand_sources
 from . import analysis_client
 from .llm_client import structured
 from .page_evidence import inspect_page, REGION_LABEL
@@ -21,7 +25,8 @@ search — гибридный поиск по тексту/OCR. read_page — п
 Если рисунок отсылает к таблице, посмотри обе страницы. Проверяй заголовки, столбцы, шаг и вид резьбы,
 период, знак, валюту, масштаб. Сверяй визуальное чтение с текстовым слоем или OCR. При расхождении сообщи
 об этом и укажи страницу. Не угадывай значение. Предлагай явное условие или уточняй недостающие параметры.
-Для арифметических вопросов используй calculate и его результат. Цитату операнда скопируй дословно из
+Для одной операции с двумя числами используй calculate. Для ряда, сводной статистики, преобразования
+нескольких значений и графиков используй python_analysis, если он доступен. Цитату операнда скопируй дословно из
 текста, OCR или вопроса. При операции с отчётными строками обязательно сопоставь названия, периоды и единицы.
 Уточнение продолжает прежнюю тему. Используй историю, чтобы раскрыть слова вроде «мелкий шаг» и «а для него».
 Учитывай оглавление страниц: номер приложения и область применения важнее сходства чисел.
@@ -34,7 +39,9 @@ S1, S2… — доказательства, C1… — расчёты, Q — во
 в ответе. Для рисунка и таблицы ссылайся на реально просмотренные страницы. В marks давай дословную
 строку или ячейку с этой страницы. Сообщай только запрошенные размеры. Формулы пиши обычными символами,
 с единицами, без LaTeX. Не восстанавливай недостающие числа по памяти.
-Если подтверждения недостаточно, укажи, что именно требуется. Не печатай внутренние рассуждения.
+Если несколько строк или столбцов подходят при разных условиях, укажи значение с условием для каждого
+или задай уточняющий вопрос. Не выбирай первый столбец по умолчанию. Если подтверждения недостаточно,
+укажи, что именно требуется. Сам ответ пиши на языке вопроса. Не печатай внутренние рассуждения.
 В goal кратко назови результат для пользователя. remaining — актуальный порядок оставшейся работы, включая
 текущий вызов и подготовку ответа. На первом ходу review=initial и finding пусто. Далее оцени фактический
 результат предыдущего вызова: ok или feedback и короткий проверяемый факт для пользователя. Сохрани,
@@ -88,7 +95,7 @@ def run(sid, question, docs, history, trace, k):
             dialogue.append(turn)
     original_question = question
     if dialogue and "ответ" in dialogue[-1] and len(question) <= 1200:
-        trace.start("dialogue", "Как понят вопрос", "Сопоставляем вопрос с предыдущей репликой")
+        trace.start("dialogue", "Контекст беседы", "Проверяем, относится ли вопрос к прошлой реплике")
         try:
             scope = structured([{"role":"system", "content":
                 "Разреши отсылки в сообщении пользователя по предыдущей беседе. Это переформулировка, без ответа. "
@@ -101,23 +108,23 @@ def run(sid, question, docs, history, trace, k):
                 QuestionScope, max_tokens=420)
             if scope.is_follow_up:
                 question = scope.question
-            trace.finish("dialogue", question, queries=[original_question])
+            else:
+                dialogue = []
+                history = []
+            trace.finish("dialogue", question, follow_up=scope.is_follow_up)
         except Exception:
             logger.warning("Could not resolve follow-up; using original question and dialogue", exc_info=True)
-            trace.finish("dialogue", "Использованы исходная формулировка и история беседы", queries=[original_question])
+            trace.finish("dialogue", "Использованы исходная формулировка и история беседы", outcome="fallback")
     sources, observations, calculations, seen = [], [], {}, set()
     analyses = []
     goal, remaining, previous = "", [], None
     can_analyze = analysis_client.available()
-    wants_plot = bool(re.search(r"(?:постро|нарис|сдела|созда|покаж|вывед)\w*.{0,28}(?:график|диаграмм)|\bplot\b", question, re.I))
     searches = 0
     viewed = False
-    needs_visual = any(d.pages for d in docs) and re.search(
-        r"черт[её]ж|рисунк|на (?:рис\.|иллюстрац|схем|диаграмм|график)|по (?:диаграмм|график)|в таблице|проточк|каким сверлом|диаметр сверла",
-        question, re.I)
-    needs_calc = re.search(r"сложи|сумм(?:арн|у .*и)|умнож|произведени|разниц|на сколько|вычти|посчитай|рассчита|во сколько раз", question, re.I)
+    requirements = set()
     deadline = monotonic() + 360
-    answer = "Подтверждённых данных для ответа пока недостаточно."
+    answer = ""
+    verified = False
     def record(ref):
         ref["section"] = section_at(sections.get(ref["document_id"], {}), ref.get("page"))
         key = (ref["document_id"], ref.get("chunk_index"), ref.get("page"), ref.get("region"), ref.get("focus"))
@@ -128,9 +135,10 @@ def run(sid, question, docs, history, trace, k):
         sources.append(source)
         return source
 
+    last_python_error = None
     for index in range(1, 10):
         if monotonic() >= deadline:
-            answer += " Истекло время проверки источников."
+            answer = "Проверка ответа не завершилась за отведённое время."
             break
         key = f"tool-{index}"
         planning = f"plan-{index}"
@@ -152,28 +160,53 @@ def run(sid, question, docs, history, trace, k):
                    "цель": goal, "предыдущий план": remaining,
                    "предыдущие реплики (контекст беседы, факты проверь заново)": dialogue[-4:],
                    "результаты инструментов": observations, "осталось ходов": 10 - index}
+        messages = [{"role": "system", "content": PROMPT},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+        schema = choice_schema(tuple(available))
+        next_planned = remaining[1]["tool"] if len(remaining)>1 else None
+        stream_code = PythonAnalysis in available and (next_planned=="python_analysis" or
+            ("plot" in requirements and not any(a.get("png") for a in analyses)) or last_python_error is not None)
+        def show_code(code):
+            trace.update(planning, python_phase="writing", code=code)
         try:
-            decision = structured([{"role": "system", "content": PROMPT}, {"role": "user", "content":
-                                    json.dumps(payload, ensure_ascii=False)}], choice_schema(tuple(available)))
+            try:
+                decision = structured(messages, schema, on_code=show_code if stream_code else None)
+            except (TransportError, APIConnectionError):
+                if not stream_code or monotonic() >= deadline:
+                    raise
+                trace.update(planning, detail="Повторяем запрос к модели", code=None, python_phase=None)
+                decision = structured(messages, schema)
+            except ValidationError as exc:
+                issues = "; ".join(".".join(map(str, e["loc"])) + ": " + e["msg"]
+                                   for e in exc.errors(include_input=False, include_url=False)[:5])
+                trace.update(planning, detail="Уточняем параметры инструмента", code=None, python_phase=None)
+                messages.append({"role":"user", "content":"Предыдущий выбор не прошёл проверку: " + issues +
+                                 ". Сформируй исправленное действие в пределах схемы."})
+                decision = structured(messages, schema)
             action = decision.function
         except Exception:
             logger.warning("Unable to select a schema-valid document action", exc_info=True)
             trace.finish(planning, "Модель не вернула действие по схеме", outcome="error")
             if index < 2:
                 continue
-            answer += " Модели не удалось выбрать следующий инструмент."
+            answer = "Проверка ответа прервана. Модели не удалось выбрать следующий инструмент."
             break
         goal = goal or decision.goal
+        requirements.update(decision.requirements)
         remaining = [item.model_dump() for item in decision.remaining]
         trace.finish(planning, remaining[0]["task"], goal=goal, remaining=remaining, reviews=previous,
                      available=[t.tool_name for t in available],
                      change=decision.change if previous else "initial",
-                     verdict=decision.review if previous else "initial", finding=decision.finding if previous else "")
+                     verdict=decision.review if previous else "initial", finding=decision.finding if previous else "",
+                     code=None, python_phase=None)
         signature = action.model_dump_json()
         titles = {Search: "Поиск в документах", ReadPage: "Чтение оригинала", Calculate: "Расчёт",
                   PythonAnalysis: "Анализ в Python", Finish: "Проверка ответа"}
         title = next(label for cls, label in titles.items() if isinstance(action, cls))
-        trace.start(key, title, action=action.tool_name, plan=planning)
+        python_data = {}
+        if isinstance(action, PythonAnalysis):
+            python_data = {"code":action.code, "python_phase":"inputs", "retry_of":last_python_error}
+        trace.start(key, title, action=action.tool_name, plan=planning, **python_data)
         previous = key
         try:
             if signature in seen:
@@ -212,14 +245,24 @@ def run(sid, question, docs, history, trace, k):
                 trace.finish(key, value["expression"], calculation=result,
                              hits=[s for s in sources if f"S{s['number']}" in refs])
             elif isinstance(action, PythonAnalysis):
-                analysis = analysis_client.analyze(action, sources, calculations, original_question)
+                analysis = analysis_client.analyze(action, sources, calculations, original_question,
+                    on_execute=lambda rows: trace.update(key, python_phase="running", inputs=rows))
+                last_python_error = None
                 analyses.append(analysis)
                 result = {k: v for k, v in analysis.items() if k != "png"}
                 used = {n for p in analysis["operands"] for n in p["sources"]}
-                trace.finish(key, analysis["title"], analysis=analysis,
+                trace.finish(key, analysis["title"], analysis=analysis, python_phase="done",
                              hits=[s for s in sources if s["number"] in used])
             else:
                 citations = [int(n) for n in re.findall(r"\[(\d+)\]", action.answer)]
+                # Link computed inputs by their recorded provenance. The verifier
+                # still checks every claim in the draft against these sources.
+                if not citations and (calculations or analyses):
+                    citations = sorted({n for v in [*calculations.values(), *analyses] for op in v["operands"]
+                                        for n in operand_sources(op["ref"], calculations)})
+                    if citations:
+                        links = " ".join(f"[{n}]" for n in citations)
+                        action = action.model_copy(update={"answer": f"{action.answer}\n\n{links}"})
                 if any(n < 1 or n > len(sources) for n in citations):
                     raise ValueError("Исправьте ссылки на номера полученных источников")
                 claimed = set(re.findall(r"приложени[еяию]\s+(\d+)", action.answer, re.I))
@@ -234,7 +277,7 @@ def run(sid, question, docs, history, trace, k):
                     if not tables.issubset(set(re.findall(table_number, text, re.I))):
                         raise ValueError("Номер таблицы не подтверждён в тексте процитированной страницы. "
                                          "Сошлитесь на страницу и строку либо проверьте заголовок таблицы.")
-                if needs_visual and not viewed and not any(o.get("error") and o.get("tool") == "read_page" for o in observations):
+                if "original_page" in requirements and any(d.pages for d in docs) and not viewed and not any(o.get("error") and o.get("tool") == "read_page" for o in observations):
                     raise ValueError("Для ответа сначала откройте страницу с рисунком или таблицей")
                 if viewed and citations and not any(sources[n-1].get("kind") == "page" for n in citations):
                     raise ValueError("Добавьте ссылку из реестра на прочитанный оригинал рисунка или таблицы")
@@ -244,12 +287,12 @@ def run(sid, question, docs, history, trace, k):
                         raise ValueError("Номер страницы PDF у ссылки расходится с реестром. Исправьте ссылку.")
                 drawing_conclusion = bool(re.search(r"\d", re.sub(r"\[\d+\]", "", action.answer)))
                 limited = re.search(r"недостаточ|не удалось|невозмож|не указан|не найден|уточнит|не подтвержд", action.answer, re.I)
-                if needs_calc and not calculations and not analyses and drawing_conclusion and not limited:
-                    raise ValueError("Для вычисляемого числового ответа требуется успешный вызов calculate")
+                if "computation" in requirements and not calculations and not analyses and drawing_conclusion and not limited:
+                    raise ValueError("Подтвердите вычисление калькулятором или числовым анализом в Python")
                 if sources and not citations and drawing_conclusion:
                     raise ValueError("Укажите номер источника [1] после числового утверждения")
-                if wants_plot and can_analyze and not any(a.get("png") for a in analyses) and not limited:
-                    raise ValueError("Запрошен график: вызовите python_analysis с chart=bar или line.")
+                if "plot" in requirements and not any(a.get("png") for a in analyses) and not limited:
+                    raise ValueError("Запрошен график. Постройте его в Python или явно укажите, почему он недоступен.")
                 checks = {"вопрос": original_question, "предмет с учётом беседы": question, "контекст беседы": dialogue[-1:], "ответ": action.answer,
                           "источники": [{"номер": n, "имя": sources[n-1]["name"], "стр": sources[n-1].get("page"),
                                         "текст": sources[n-1]["text"][:8500]} for n in sorted(set(citations))[:12]],
@@ -269,27 +312,41 @@ def run(sid, question, docs, history, trace, k):
                 for mark in action.marks:
                     if mark.source in citations:
                         sources[mark.source-1].setdefault("anchors", []).append(mark.quote)
-                for calculation in calculations.values():
+                for calculation in [*calculations.values(), *analyses]:
                     for op in calculation["operands"]:
                         if op["ref"].startswith("S"):
                             src = sources[int(op["ref"][1:])-1]
                             src.setdefault("anchors", []).append(op["value"])
                 facts = [f.model_dump() for f in action.facts if f.source in citations]
                 trace.finish(key, verdict.finding, facts=facts, verdict="ok")
+                verified = True
                 break
             observations.append({"tool": action.tool_name, "arguments": action.model_dump(), "result": result})
         except (ValueError, ArithmeticError) as exc:
-            trace.finish(key, str(exc), outcome="error")
+            if isinstance(action, PythonAnalysis):
+                last_python_error = key
+                trace.finish(key, str(exc), outcome="error", python_phase="error")
+            else:
+                trace.finish(key, str(exc), outcome="error")
             observations.append({"tool": action.tool_name, "arguments": action.model_dump(), "error": str(exc)})
         except Exception:
             logger.warning("Document tool failed: %s", action.tool_name, exc_info=True)
             message = "Не удалось получить результат инструмента"
-            trace.finish(key, message, outcome="error")
+            if isinstance(action, PythonAnalysis):
+                last_python_error = key
+                trace.finish(key, message, outcome="error", python_phase="error")
+            else:
+                trace.finish(key, message, outcome="error")
             observations.append({"tool": action.tool_name, "error": message})
     else:
-        answer += " Достигнут предел действий агента."
-    if answer.startswith("Подтверждённых данных для ответа пока недостаточно.") and sources:
-        if calculations:
+        answer = "Агент исчерпал число шагов до завершения проверки ответа."
+    if not verified and sources:
+        if analyses:
+            last = analyses[-1]
+            refs = sorted({n for op in last["operands"] for n in op["sources"]})
+            answer += "\n\n" + last["title"] + " · " + ", ".join(last["values"]) + " " + last["unit"]
+            answer += " " + " ".join(f"[{n}]" for n in refs)
+        elif calculations:
             last = list(calculations.values())[-1]
             operands = [op["ref"][1:] for op in last["operands"] if op["ref"].startswith("S")]
             answer += "\n\nВыполненный расчёт: " + last["expression"] + " " + " ".join(f"[{n}]" for n in dict.fromkeys(operands))

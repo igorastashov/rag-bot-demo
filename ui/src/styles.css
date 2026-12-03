@@ -410,6 +410,8 @@ textarea::placeholder { color: #786f65; opacity: 1; }
 .search-flow > button:last-child { margin-top:.65rem; }
 .search-flow > button:last-child::before { bottom:calc(100% + 1px); height:.65rem; }
 .flow-review { color:var(--ink); }
+.python-run { margin:.55rem 0; }
+.python-run pre { margin:.25rem 0; white-space:pre-wrap; }
 .plan-log > div { margin:.55rem 0; }
 .task-tool { margin-left:.3rem; color:var(--muted); }
 .step-reading, .page-reading, .analysis-figure { overflow-x:auto; }

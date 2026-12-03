@@ -1,8 +1,11 @@
 from typing import Iterable
 import logging
 import re
+from time import monotonic
 
+import httpx
 from openai import OpenAI
+from pydantic_core import from_json
 
 from .config import get_settings
 
@@ -15,14 +18,39 @@ _client = OpenAI(
 )
 
 
-def structured(messages, schema, max_tokens=3000):
-    response = _client.with_options(timeout=100, max_retries=1).chat.completions.create(
+def structured(messages, schema, max_tokens=3000, *, on_code=None):
+    request = dict(
         model=_settings.llm_model_name, messages=messages, temperature=0, max_tokens=max_tokens,
         response_format={"type": "json_schema", "json_schema": {
             "name": schema.__name__, "strict": True, "schema": schema.model_json_schema()}},
         extra_body={"chat_template_kwargs": {"enable_thinking": False}},
     )
-    return schema.model_validate_json(response.choices[0].message.content or "")
+    if on_code is None:
+        response = _client.with_options(timeout=100, max_retries=1).chat.completions.create(**request)
+        return schema.model_validate_json(response.choices[0].message.content or "")
+    content, shown, last = "", "", 0
+    stream = _client.with_options(timeout=httpx.Timeout(40, connect=8), max_retries=0).chat.completions.create(
+        **request, stream=True)
+    with stream as chunks:
+        for chunk in chunks:
+            if not chunk.choices:
+                continue
+            content += chunk.choices[0].delta.content or ""
+            if chunk.choices[0].finish_reason:
+                break
+            if '"code"' not in content or monotonic() - last < .12:
+                continue
+            last = monotonic()
+            try:
+                partial = from_json(content, allow_partial="trailing-strings")
+            except ValueError:
+                continue
+            action = partial.get("function") if isinstance(partial, dict) else None
+            code = action.get("code") if isinstance(action, dict) else None
+            if isinstance(code, str) and 0 < len(code) <= 1400 and code != shown:
+                shown = code
+                on_code(code)
+    return schema.model_validate_json(content)
 
 
 def chat(
@@ -31,6 +59,7 @@ def chat(
     temperature: float = 0.2,
     *,
     enable_thinking: bool | None = None,
+    timeout: float | None = None,
 ) -> str:
     """
     Call the local Qwen (vLLM) endpoint using OpenAI-compatible API.
@@ -56,7 +85,8 @@ def chat(
         temperature,
     )
 
-    response = _client.chat.completions.create(
+    client = _client if timeout is None else _client.with_options(timeout=timeout, max_retries=0)
+    response = client.chat.completions.create(
         model=_settings.llm_model_name,
         messages=messages_list,
         max_tokens=effective_max_tokens,

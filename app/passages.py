@@ -63,6 +63,18 @@ def ensure(sid, documents):
 _stop = set("и в во на по с со от к из как какой какая какие что это у ли для the of is a".split())
 
 
+def fits_result_limit(sid, docs, limit):
+    if not docs:
+        return False
+    slots = ",".join("?" for _ in docs)
+    with index(sid) as db:
+        known = db.execute(f"SELECT COUNT(*) FROM indexed WHERE doc IN ({slots})", tuple(docs)).fetchone()[0]
+        if known != len(docs):
+            return False
+        rows = db.execute(f"SELECT seq FROM passages WHERE doc IN ({slots}) LIMIT ?", (*docs, limit + 1))
+        return len(rows.fetchall()) <= limit
+
+
 def bm25_terms(query):
     return [w for w in dict.fromkeys(re.findall(r"[^\W_]+", query.casefold())) if w not in _stop][:40]
 

@@ -28,6 +28,10 @@ class Trace:
         self.steps[key] = {"id": key, "title": title, "detail": detail, "status": "active", **data}
         self.emit(self.steps[key].copy())
 
+    def update(self, key, **data):
+        self.steps[key].update(data)
+        self.emit(self.steps[key].copy())
+
     def finish(self, key, detail, **data):
         step = self.steps[key]
         step.update(status="done", detail=detail, ms=round((monotonic() - self.starts[key]) * 1000), **data)
@@ -37,7 +41,7 @@ class Trace:
 def _model_list(instruction, payload, tokens):
     raw = chat([{"role": "system", "content": instruction},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
-               temperature=0, max_tokens=tokens, enable_thinking=False)
+               temperature=0, max_tokens=tokens, enable_thinking=False, timeout=45)
     match = re.search(r"\[[\s\S]*\]", raw)
     values = json.loads(match.group()) if match else None
     if not isinstance(values, list):
@@ -72,7 +76,8 @@ def retrieve(sid, question, history, names, trace, k):
     trace.start("queries", "Поисковые формулировки", "Подбираем варианты вопроса")
     queries = [question]
     try:
-        alternatives = _model_list(
+        all_fit = passages.fits_result_limit(sid, names, min(k, SEARCH_K))
+        alternatives = [] if all_fit else _model_list(
             "Составь до двух коротких самостоятельных поисковых запросов по вопросу пользователя. "
             "Сохраняй номера стандартов, марки, единицы и смысл, не придумывай ответы. Верни только JSON-массив строк.",
             {"предыдущие вопросы": [m.content[:512] for m in history if m.role == "user"][-2:], "вопрос": question}, 240)
@@ -81,7 +86,8 @@ def retrieve(sid, question, history, names, trace, k):
                 queries.append(q.strip())
             if len(queries) == 3:
                 break
-        note = f"В поиске формулировок: {len(queries)}"
+        note = ("Достаточно исходного запроса: все фрагменты помещаются в выдачу"
+                if all_fit else f"В поиске формулировок: {len(queries)}")
     except Exception:
         log.warning("Query expansion unavailable", exc_info=True)
         note = "Использован исходный вопрос · переформулирование недоступно"
@@ -121,8 +127,8 @@ def retrieve(sid, question, history, names, trace, k):
                  metric="rrf", hits=[{**_ref(candidates[key], names), "score": weights[key], "rank": i}
                                      for i, key in enumerate(ranked, 1)])
     trace.start("rerank", "Повторный отбор")
-    note = "Все кандидаты поместились в контекст"
-    if len(shortlist) > 1:
+    note = "Все кандидаты помещаются в контекст · сохранён порядок поиска"
+    if len(shortlist) > k:
         try:
             items = [{"номер": i, "источник": names[key[0]], "текст": candidates[key]["body"][:1000]}
                      for i, key in enumerate(shortlist, 1)]

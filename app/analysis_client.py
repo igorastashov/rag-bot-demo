@@ -5,7 +5,7 @@ import socket
 import stat
 from pathlib import Path
 
-from .agent_tools import _operand
+from .agent_tools import _operand, operand_sources
 
 SOCKET = Path(os.getenv("ANALYSIS_SOCKET", "/ipc/analysis.sock"))
 
@@ -17,24 +17,22 @@ def available():
         return False
 
 
-def analyze(action, sources, calculations, question):
+def analyze(action, sources, calculations, question, on_execute=None):
     if not any(p.ref.startswith(("S", "C")) for p in action.points):
         raise ValueError("Для анализа нужен хотя бы один операнд из документа.")
     inputs, rows = [], []
-    def origins(ref):
-        if ref.startswith("S"):
-            return [int(ref[1:])]
-        return [n for op in calculations.get(ref, {}).get("operands", []) for n in origins(op["ref"])]
     for p in action.points:
         value, ref = _operand(p, sources, calculations, question)
         inputs.append(str(value))
-        rows.append({**ref, "label": p.label, "sources": sorted(set(origins(p.ref)))})
+        rows.append({**ref, "label": p.label, "sources": sorted(set(operand_sources(p.ref, calculations)))})
     payload = {"code": action.code, "values": inputs, "labels": [p.label for p in action.points],
                "title": action.title, "unit": action.unit, "chart": action.chart}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(18)
         conn.connect(str(SOCKET))
         conn.sendall(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
+        if on_execute:
+            on_execute(rows)
         with conn.makefile("rb") as reader:
             raw = reader.readline(1_000_000)
     reply = json.loads(raw)

@@ -5,7 +5,7 @@ import operator
 import re
 from typing import ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sgr_agent_core.next_step_tool import NextStepToolsBuilder
 
 from .page_evidence import Region
@@ -66,10 +66,20 @@ class PlannedTask(Schema):
 
 class Plan(Schema):
     goal: str = Field(min_length=1, max_length=260, description="User-visible deliverable in Russian")
+    requirements: list[Literal["original_page", "computation", "plot"]] = Field(default_factory=list, max_length=3,
+        description="What the question requires: original_page if the answer depends on visual layout, computation for derived values, plot for a requested chart. Empty for ordinary lookup.")
     review: Literal["initial", "ok", "feedback"]
     change: Literal["initial", "continue", "shorten", "extend", "replace"] = Field(description="How the remaining plan changed after the observation. Simply completing a planned step means continue.")
     finding: str = Field(max_length=280, description="Short observable result of the previous tool, or missing evidence. Empty on the first step.")
     remaining: list[PlannedTask] = Field(min_length=1, max_length=5, description="Ordered tasks in Russian and intended tools. The first task uses the tool selected in function.")
+
+    @field_validator("finding", mode="before")
+    @classmethod
+    def shorten_caption(cls, value):
+        # The caption is presentation text. Never truncate evidence or tool arguments.
+        if isinstance(value, str) and len(value) > 280:
+            return value[:279].rsplit(" ", 1)[0].rstrip() + "…"
+        return value
 
 
 class Verdict(Schema):
@@ -111,7 +121,7 @@ def compact(s):
     return " ".join(s.replace("−", "-").split()).casefold()
 
 
-def numeric(token):
+def numeric(token, *, comma_groups=False):
     raw = compact(token)
     accounting = raw.startswith("(") and raw.endswith(")")
     if accounting:
@@ -124,9 +134,12 @@ def numeric(token):
         raw = raw.replace(",", "")
     elif "," in raw:
         # For one comma and three digits the document locale is ambiguous.
-        if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+", raw):
-            raise ValueError("Неоднозначный разделитель тысяч. Используйте строку с однозначной записью числа.")
-        raw = raw.replace(",", ".")
+        if re.fullmatch(r"[+-]?\d{1,3},\d{3}", raw):
+            if not comma_groups:
+                raise ValueError("Неоднозначный разделитель тысяч. Используйте строку с однозначной записью числа.")
+            raw = raw.replace(",", "")
+        else:
+            raw = raw.replace(",", ".")
     return Decimal(("-" if accounting else "") + raw)
 
 
@@ -142,12 +155,18 @@ def _operand(op, sources, calculations, question):
         body = src.get("layout", src["text"])
     else:
         raise ValueError("Неизвестная ссылка на операнд")
-    target = numeric(op.value)
-    pattern = r"(?<![\d.,])(?:\([+-]?\d[\d\u00a0\u202f ,.]*(?:\d)?\)|[+−-]?(?:\d{1,3}(?:[ \u00a0\u202f]\d{3}(?!\d))+|\d+)(?:[,.]\d+)?)"
+    # A single comma followed by three digits is ambiguous. Resolve it only
+    # when other numbers in this source demonstrate the grouping convention.
+    comma_groups = bool(re.search(r"\b\d{1,3}(?:,\d{3}){2,}\b|\b\d{1,3},\d{3}\.\d+\b", body) or
+        (re.search(r"\b\d+\.\d{1,2}\b", body) and len(re.findall(r"\b[1-9]\d{0,2},\d{3}\b", body)) >= 2
+         and not re.search(r"\b\d+,\d{1,2}\b", body)))
+    target = numeric(op.value, comma_groups=comma_groups)
+    unsigned = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d,])|\d{1,3}(?:[ \u00a0\u202f]\d{3}(?!\d))+(?:[.,]\d+)?|\d+(?:[,.]\d+)?)"
+    pattern = rf"(?<![\d.,])(?:\([+-]?{unsigned}\)|[+−-]?{unsigned})"
     matches = []
     for m in re.finditer(pattern, body):
         try:
-            if numeric(m[0]) == target:
+            if numeric(m[0], comma_groups=comma_groups) == target:
                 matches.append(m)
         except ValueError:
             continue
@@ -166,6 +185,12 @@ def _operand(op, sources, calculations, question):
     else:
         raise ValueError(f"Значение {op.value} в {op.ref} отсутствует либо неоднозначно. Выберите строку из текста/OCR.")
     return target, {"ref": op.ref, "value": m[0], "quote": line[:320] if len(line) <= 320 else m[0]}
+
+
+def operand_sources(ref, calculations):
+    if ref.startswith("S"):
+        return [int(ref[1:])]
+    return [n for op in calculations.get(ref, {}).get("operands", []) for n in operand_sources(op["ref"], calculations)]
 
 
 def calculate(action, sources, calculations, question):

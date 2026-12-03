@@ -33,8 +33,7 @@ export function TraceView({ steps = [], live = false, onSource }) {
     {/(?:^|-)queries$/.test(step.id) && step.queries ?
       <ol className="search-queries">{step.queries.map((q,i)=><li key={i}>{q}</li>)}</ol> :
       step.queries?.map((q,i)=><div className="step-reading" key={i}><PageReading text={q} /></div>)}
-    {step.analysis && <><pre>{step.analysis.code}</pre><p>{step.analysis.values.join(' · ')} {step.analysis.unit}</p></>}
-    {(step.calculation || step.analysis)?.operands.map((op,i)=><p key={i}>{op.ref} · {op.quote}</p>)}
+    {(step.calculation?.operands || step.analysis?.operands || step.inputs)?.map((op,i)=><p key={i}>{op.label || op.ref} · {op.quote}</p>)}
     {step.metric==='bm25' && step.groups?.length>0 && <p>Ищем фрагменты хотя бы с одним словом из формулировки.</p>}
     {step.groups?.map((g,i)=><details key={i} className="hit-group">
       <summary>{i+1}. {g.terms ? (g.terms.join(' · ') || 'Нет поисковых слов') : g.query} <small>Фрагментов: {g.hits.length}</small></summary>

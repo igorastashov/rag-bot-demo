@@ -15,6 +15,13 @@ def check(url):
         browser = pw.chromium.launch(channel="chrome")
         ctx = browser.new_context(base_url=url)
         page = ctx.new_page()
+        page.add_init_script("""{
+            window.pythonPhases = [];
+            new MutationObserver(() => {
+                const label = document.querySelector('.python-run small')?.textContent;
+                if (label && label !== window.pythonPhases.at(-1)) window.pythonPhases.push(label);
+            }).observe(document, {subtree:true, childList:true, characterData:true});
+        }""")
         page.goto("/")
         page.locator('input[type="file"]').set_input_files(str(pdf))
         opener = page.get_by_role("button", name=pdf.name, exact=True)
@@ -82,6 +89,9 @@ def check(url):
         image = Image.open(BytesIO(base64.b64decode(analysis["png"])))
         assert image.format == "PNG" and image.width > 400
         assert sorted(map(float,analysis["values"])) == [31.1,37.5] and all(p["ref"].startswith("S") for p in analysis["operands"])
+        phases = page.evaluate("window.pythonPhases")
+        assert "Код передан в песочницу" in phases, phases
+        print("Python in browser:", phases, flush=True)
         page.reload()
         expect(article.locator("figure img")).to_be_visible()
         figure = article.locator("figure").first
@@ -92,8 +102,9 @@ def check(url):
         expect(article.get_by_role("button", name="Ход поиска")).to_have_attribute("aria-expanded","true")
         rail = article.get_by_role("navigation", name="Выполненные шаги")
         rail.get_by_role("button", name="Анализ в Python").first.click()
-        article.get_by_text("Код и данные", exact=True).click()
         expect(article.locator(".flow-panel pre")).to_contain_text("values")
+        article.get_by_text("Исходные данные", exact=True).click()
+        expect(article.locator(".flow-panel")).to_contain_text("Выполнено в песочнице")
         rail.get_by_role("button", name="Составление плана").click()
         expect(article.locator(".flow-panel ol").first).to_be_visible()
         expect(article.get_by_text("История плана", exact=True)).to_have_count(0)
