@@ -43,43 +43,104 @@ def check(url):
         step("plan-1","Составление плана","active")
         expect(rail.get_by_role("button", name="Составление плана")).to_have_attribute("aria-current","step")
         expect(flow.locator(".flow-clock")).not_to_have_text("0 с", timeout=5000)
-        step("plan-1","Составление плана",remaining=[search,calc,finish],goal="Найти подтверждение",change="initial")
-        planned = rail.get_by_role("button",name="Поиск в документах")
+        step("plan-1","Составление плана",remaining=[search,read,calc,finish],goal="Найти подтверждение",change="initial")
+        planned = rail.get_by_role("button", name="Поиск в документах")
+        panel = flow.get_by_role("region", name="Подробности шага")
         expect(planned).to_be_visible()
         planned.evaluate("e=>window.firstNode=e")
         step("tool-1","Поиск в документах","active",action="search",plan="plan-1")
         expect(planned).to_have_attribute("aria-current","step")
         assert planned.evaluate("e=>e===window.firstNode")
-        step("tool-1","Поиск в документах",action="search",plan="plan-1",outcome="error")
-        step("plan-2","Оценка результата и план",change="replace",reviews="tool-1",finding="Нет строки для расчёта.",
-             remaining=[search,read,finish],goal="Найти подтверждение")
-        step("tool-2","Поиск в документах","active",action="search",plan="plan-2")
-        expect(rail.get_by_text("Прежний план",exact=True)).to_be_visible()
-        retired = rail.locator('[data-state="superseded"] button').first
-        retired.click()
-        expect(flow.get_by_text("Пункт прежнего плана")).to_be_visible()
-        expect(planned).to_have_count(2)
-        expect(planned.nth(1)).to_have_attribute("aria-current","step")
-        original = planned.first.bounding_box()
-        rail.get_by_role("button",name="План изменён").click()
-        page.get_by_text("Прежняя ветка",exact=True).click()
-        assert abs(original["y"]-planned.first.bounding_box()["y"]) < 1
-        expected = rail.get_by_role("button",name="Чтение оригинала")
-        expected.click()
-        expect(planned.nth(1)).to_have_attribute("aria-current","step")
-        step("tool-2","Поиск в документах",action="search",plan="plan-2")
+        queries = ["Выручка группы в 2024", "Финансовые показатели"]
+        groups = [dict(query=q, hits=[]) for q in queries]
+        step("queries", "Поисковые формулировки", parent="tool-1", queries=queries)
+        step("vectors", "Векторизация", parent="tool-1", ms=30)
+        # Historical wording must also render via the combined semantic stage.
+        history["vectors"]["detail"] = "BGE-M3 · векторов: 2 · размерность: 1024"
+        page.evaluate("s=>window.emitEvent({step:s})", history["vectors"])
+        step("lexical","По словам",parent="tool-1",metric="bm25",
+             groups=[{**groups[0], "terms":["выручка","группы","2024"]}, groups[1]])
+        step("semantic","По смыслу",parent="tool-1",metric="l2",groups=groups)
+        step("fusion","Объединение результатов",parent="tool-1",metric="rrf")
+        step("rerank","Повторный отбор",parent="tool-1")
+        step("tool-1","Поиск в документах",action="search",plan="plan-1",queries=[queries[0]])
+        planned.click()
+        panel.get_by_text("Этапы поиска",exact=True).click()
+        button = lambda name: panel.get_by_role("button", name=name, exact=True)
+        button("Поисковые формулировки").click()
+        expect(panel.locator("ol.search-queries li")).to_have_text(queries)
+        button("По словам").click()
+        expect(panel.locator(".hit-group").first).to_contain_text("выручка · группы · 2024")
+        button("По смыслу").click()
+        expect(panel).to_contain_text("Векторов: 2 · размерность: 1024")
+        expect(panel).not_to_contain_text("BGE-M3")
+        boxes = [button(name).bounding_box() for name in
+                 ("Поисковые формулировки","По словам","По смыслу","Объединение результатов","Повторный отбор")]
+        assert boxes[0]["y"] < boxes[1]["y"] == boxes[2]["y"] < boxes[3]["y"] < boxes[4]["y"]
+        assert boxes[1]["x"] < boxes[2]["x"]
+        expect(panel.get_by_text("Результат поиска",exact=True)).to_be_visible()
+
+        step("plan-2","Оценка результата и план",change="shorten",reviews="tool-1",
+             finding="В поиске найдены оба значения.",remaining=[calc,finish],goal="Найти подтверждение")
+        step("tool-2","Расчёт","active",action="calculate")
+        expect(rail.get_by_role("button",name="План изменён")).to_have_count(0)
+        expect(rail.locator('[data-state="superseded"] button')).to_have_count(3)
+        active_calc = rail.locator('[aria-current="step"]')
+        expect(active_calc).to_have_text("Расчёт")
+        main = active_calc.bounding_box()
+        owner = planned.bounding_box()
+        retired = rail.locator('[data-state="superseded"] button')
+        side = retired.first.bounding_box()
+        assert abs(main["x"]-owner["x"]) <= 1 and owner["y"] < main["y"]
+        assert side["x"] > main["x"]+main["width"] and abs(side["y"]-main["y"]) <= 1
+        retired.nth(1).click()
+        expect(panel).to_contain_text("Прежний план · шаг не выполнялся")
+        expect(panel).not_to_contain_text("В поиске найдены оба значения.")
+        expect(panel.locator("details")).to_have_count(0)
+        expect(active_calc).to_have_text("Расчёт")
+        planned.click()
+        expect(panel).to_contain_text("В поиске найдены оба значения.")
+
+        divider = flow.get_by_role("separator",name="Ширина дерева")
+        before = rail.bounding_box()["width"]
+        handle = divider.bounding_box()
+        x, y = handle["x"]+handle["width"]/2, handle["y"]+10
+        page.mouse.move(x,y)
+        page.mouse.down()
+        page.mouse.move(x+48,y,steps=5)
+        page.mouse.up()
+        assert rail.bounding_box()["width"] > before+35
+        divider.focus()
+        divider.press("Home")
+        expect(divider).to_have_attribute("aria-valuenow","29")
+        divider.press("ArrowRight")
+        expect(divider).to_have_attribute("aria-valuenow","31")
+        divider.press("End")
+        expect(divider).to_have_attribute("aria-valuenow","65")
+        assert page.evaluate("localStorage.getItem('trace-tree-width')") == "65"
+
+        # A second review changes the next action. Both former routes must remain
+        # individually selectable, including a tool later used on the actual path.
+        step("tool-2","Расчёт",action="calculate")
+        step("plan-3","Оценка результата и план",change="extend",reviews="tool-2",
+             finding="Нужна сверка исходной страницы.",remaining=[read,finish])
         step("tool-3","Чтение оригинала",action="read_page")
         step("tool-4","Проверка ответа",action="finish",verdict="ok")
+        expect(rail.get_by_text("Прежний план",exact=True)).to_have_count(2)
+        expect(retired).to_have_count(4)
+        retired.first.click()
         step("answer","Ответ",outcome="verified")
         page.evaluate("trace=>window.emitEvent({answer:{role:'assistant', content:'Ответ по источнику.',sources:[],trace}})",list(history.values()))
         expect(page.get_by_role("article",name="Ответ",exact=True)).to_be_visible()
-        expect(expected).to_have_attribute("aria-pressed","true")
+        expect(retired.first).to_have_attribute("aria-pressed","true")
+        expect(panel).to_contain_text("шаг не выполнялся")
         expect(flow.locator(".working-ring")).to_have_count(0)
-        assert planned.first.evaluate("e=>e===window.firstNode")
+        assert planned.evaluate("e=>e===window.firstNode")
         page.set_viewport_size(dict(width=390,height=820))
+        expect(divider).to_be_hidden()
         assert flow.evaluate("e=>e.scrollWidth <= e.clientWidth + 1")
         browser.close()
-        print("Live planning, pending and active nodes, realignment, repeated search, stable selection and mobile layout OK")
+        print("Live plan, two retired branches, split and merged search, resizable columns and mobile layout OK")
 
 
 if __name__ == "__main__":

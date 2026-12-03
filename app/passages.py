@@ -63,8 +63,12 @@ def ensure(sid, documents):
 _stop = set("и в во на по с со от к из как какой какая какие что это у ли для the of is a".split())
 
 
+def bm25_terms(query):
+    return [w for w in dict.fromkeys(re.findall(r"[^\W_]+", query.casefold())) if w not in _stop][:40]
+
+
 def bm25(sid, doc_ids, query, limit):
-    words = [w for w in dict.fromkeys(re.findall(r"[^\W_]+", query.casefold())) if w not in _stop][:40]
+    words = bm25_terms(query)
     if not words or not doc_ids:
         return []
     expression = " OR ".join('"' + word + '"' for word in words)

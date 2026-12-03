@@ -86,9 +86,10 @@ def retrieve(sid, question, history, names, trace, k):
         log.warning("Query expansion unavailable", exc_info=True)
         note = "Использован исходный вопрос · переформулирование недоступно"
     trace.finish("queries", note, queries=queries)
-    trace.start("vectors", "Векторизация", "Кодируем формулировки в BGE-M3")
+    trace.start("vectors", "По смыслу", "Готовим векторы поисковых формулировок")
     vectors = encode_texts(queries)
-    trace.finish("vectors", f"BGE-M3 · векторов: {len(vectors)} · размерность: {len(vectors[0])}")
+    trace.finish("vectors", f"Векторов: {len(vectors)} · размерность: {len(vectors[0])}",
+                 vector_count=len(vectors), dimension=len(vectors[0]))
     trace.start("semantic", "По смыслу", "Ищем близкие фрагменты")
     trace.start("lexical", "По словам", "Ищем совпадения слов и обозначений")
     tasks = {search_pool.submit(_semantic, sid, names, vectors): "semantic",
@@ -105,7 +106,10 @@ def retrieve(sid, question, history, names, trace, k):
                 candidates[key] = hit
                 scores.setdefault(key, []).append(1 / (60 + rank))
                 ranked.append({**_ref(hit, names), "score": hit["score"], "rank": rank})
-            display.append({"query": query, "hits": ranked})
+            group = {"query": query, "hits": ranked}
+            if method == "lexical":
+                group["terms"] = passages.bm25_terms(query)
+            display.append(group)
         unique = len({(h["doc"], h["seq"]) for group in groups for h in group})
         trace.finish(method, f"Найдено разных фрагментов: {unique}", groups=display, metric=metric)
 
@@ -130,7 +134,7 @@ def retrieve(sid, question, history, names, trace, k):
             if not kept:
                 raise ValueError("Empty ranking")
             shortlist = [shortlist[i-1] for i in kept] + [v for i, v in enumerate(shortlist, 1) if i not in kept]
-            note = "Модель сравнила вопрос с кандидатами (до 1 000 символов каждого)"
+            note = "Модель упорядочила фрагменты по соответствию вопросу"
         except Exception:
             log.warning("Reranker unavailable", exc_info=True)
             note = "Повторная оценка недоступна · сохранён порядок RRF"

@@ -4,7 +4,7 @@ export const toolTitles = {
   search:'Поиск в документах', read_page:'Чтение оригинала', calculate:'Расчёт',
   python_analysis:'Анализ в Python', finish:'Проверка ответа',
 };
-const changes = {replace:'План изменён', extend:'План дополнен', shorten:'План сокращён'};
+const revisions = new Set(['replace', 'extend', 'shorten']);
 const toolByTitle = Object.fromEntries(Object.entries(toolTitles).map(([tool,title]) => [title,tool]));
 
 // Replay persisted and streaming events identically. Keep the identity of a proposed
@@ -15,8 +15,6 @@ export function timeline(steps, live) {
   let previousPlan;
   let previousTool;
   let search;
-  let depth = 0;
-  let nextBranch = false;
   for (const step of steps) {
     if (step.id === 'context') continue;
     if (step.parent || searchStage.test(step.id)) {
@@ -34,9 +32,9 @@ export function timeline(steps, live) {
       const old = pending;
       if (first || step.outcome === 'error') {
         rows.push({key:step.id, step, kind:'plan', children:[]});
-      } else if (previousTool) {
-        previousTool.review = step;
       }
+      const owner = (step.reviews && rows.find(r => r.step.id === step.reviews)) || previousTool;
+      if (!first && owner) owner.review = step;
       if (!step.remaining) continue;
       const used = new Set();
       pending = step.remaining.map((task,i) => {
@@ -49,15 +47,14 @@ export function timeline(steps, live) {
           step:{id:key,title,status:'planned',detail:task.task || title}};
       });
       const orderChanged = old.map(r=>r.key).join('|') !== pending.map(r=>r.key).join('|');
-      if (!first && (changes[step.change] || orderChanged)) {
-        rows.push({key:step.id, kind:'branch', depth, children:[], before:old,
-          step:{...step,title:changes[step.change] || 'План изменён'}});
-        depth++;
-        rows.push(...old.map((r,i)=>({...r,depth,former:true,firstFormer:i===0,
-          reason:step.finding, step:{...r.step,status:'superseded'}})));
+      if (!first && owner && (revisions.has(step.change) || orderChanged)) {
+        if (old.length) {
+          (owner.formerBranches ??= []).push({key:step.id, rows:old.map(r=>({
+            ...r, step:{...r.step, status:'superseded'},
+          }))});
+        }
         // Both branches may contain the same tool. The new proposal has its own identity.
         pending = pending.map((r,i)=>({...r,key:step.id+'/task-'+i,step:{...r.step,id:step.id+'/task-'+i}}));
-        nextBranch = true;
       }
       previousPlan = step;
       continue;
@@ -71,13 +68,12 @@ export function timeline(steps, live) {
         pending = pending.filter(r => r !== proposal);
       }
     }
-    const row = {key:proposal?.key || step.id, task:proposal?.task, step, depth, nextBranch, children:[]};
-    nextBranch = false;
+    const row = {key:proposal?.key || step.id, task:proposal?.task, step, children:[]};
     rows.push(row);
     if (tool) previousTool = row;
     if (tool === 'search') search = row;
     if (step.id === 'answer' && pending.length) row.unfinished = pending;
   }
-  if (live && !rows.some(r=>r.step.id === 'answer')) rows.push(...pending.map((r,i)=>({...r,depth,nextBranch:nextBranch && i===0})));
+  if (live && !rows.some(r=>r.step.id === 'answer')) rows.push(...pending);
   return rows;
 }

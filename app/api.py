@@ -94,7 +94,15 @@ def new_session(request: Request, response: Response):
 
 @app.get("/api/sessions/{session_id}")
 def session_details(sid: str = Depends(owned_session)):
-    return {"id": sid, "messages": workspace.messages(sid), **jobs.activity(sid)}
+    messages = workspace.messages(sid)
+    # Earlier BM25 traces stored the formulation but used the same tokenizer.
+    for message in messages:
+        for step in message.get("trace") or []:
+            if step.get("metric") == "bm25":
+                for group in step.get("groups", []):
+                    if "terms" not in group and isinstance(group.get("query"), str):
+                        group["terms"] = passages.bm25_terms(group["query"])
+    return {"id": sid, "messages": messages, **jobs.activity(sid)}
 
 
 @app.get("/api/sessions/{session_id}/activity")

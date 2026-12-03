@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { timeline } from './flowTimeline';
 
 const seconds = ms => ms == null ? '' : (ms < 100 ? '< 0,1' : (ms/1000).toLocaleString('ru', {maximumFractionDigits:1})) + ' с';
@@ -12,19 +12,32 @@ function TaskList({items}) {
 function SearchFlow({steps, renderDetails}) {
   const [chosen, setChosen] = useState(null);
   const get = key => steps.find(s=>s.id === key || s.id.endsWith('-'+key));
-  const current = steps.find(s=>s.id===chosen) || steps.find(s=>s.status==='active') || steps[0];
-  const branches = [[get('lexical')], [get('vectors'), get('semantic')]]
-    .map(branch=>branch.filter(Boolean)).filter(branch=>branch.length);
-  const button = s => s && <button type="button" key={s.id} aria-pressed={current.id===s.id} onClick={()=>setChosen(s.id)}>{s.title}</button>;
-  const fork = branches.length ? <div className="search-fork" key="methods">
-    {branches.map(branch=><div key={branch[0].id}>{branch.map((s,i)=><React.Fragment key={s.id}>
-      {i>0 && <span aria-hidden="true">→</span>}{button(s)}</React.Fragment>)}</div>)}
-  </div> : null;
-  const stages = [button(get('queries')), fork, button(get('fusion')), button(get('rerank'))].filter(Boolean);
+  const vectors = get('vectors');
+  const stages = {queries:get('queries'), lexical:get('lexical'), semantic:get('semantic') || vectors,
+    fusion:get('fusion'), rerank:get('rerank')};
+  const titles = {queries:'Поисковые формулировки', lexical:'По словам', semantic:'По смыслу',
+    fusion:'Объединение результатов', rerank:'Повторный отбор'};
+  const key = stages[chosen] ? chosen : Object.keys(stages).find(k=>stages[k]?.status==='active') ||
+    Object.keys(stages).find(k=>stages[k]);
+  const current = stages[key];
+  if (!current) return null;
+  const button = k => <button type="button" disabled={!stages[k]} aria-pressed={k===key}
+    aria-current={stages[k]?.status==='active'?'step':undefined} onClick={()=>setChosen(k)}>{titles[k]}</button>;
+  const vectorInfo = vectors?.vector_count != null ? `Векторов: ${vectors.vector_count} · размерность: ${vectors.dimension}` :
+    vectors?.detail?.replace(/^BGE-M3 · векторов/, 'Векторов');
+  // Saved traces include the old model name and reranker input limit.
+  const detail = current===vectors ? (vectors.status==='active' ? 'Готовим векторы поисковых формулировок' : vectorInfo) :
+    current.detail?.replace('Модель сравнила вопрос с кандидатами (до 1 000 символов каждого)',
+      'Модель упорядочила фрагменты по соответствию вопросу');
   return <>
-    <div className="search-flow" aria-label="Этапы гибридного поиска">{stages.map((s,i)=>
-      <React.Fragment key={s.key}>{i>0 && <span aria-hidden="true">→</span>}{s}</React.Fragment>)}</div>
-    <p>{current.detail} <small>{seconds(current.ms)}</small></p>{renderDetails(current)}
+    <div className="search-flow" role="group" aria-label="Этапы гибридного поиска">
+      {button('queries')}
+      <div className="search-fork"><div>{button('lexical')}</div><div>{button('semantic')}</div></div>
+      {button('fusion')}{button('rerank')}
+    </div>
+    <p>{detail} <small>{seconds(key==='semantic' && current!==vectors && current.ms!=null ? current.ms+(vectors?.ms || 0) : current.ms)}</small></p>
+    {key==='semantic' && current!==vectors && vectorInfo && <small>{vectorInfo}</small>}
+    {renderDetails(current)}
   </>;
 }
 
@@ -61,15 +74,12 @@ function RowDetails({ row, steps, renderDetails }) {
   return <div className="flow-panel" role="region" aria-label="Подробности шага" tabIndex={0}>
     <div key={row.key} className="flow-detail-content">
       <header><strong>{s.title}</strong><small>{seconds(s.ms)}</small></header>
-      {row.former && <small>Пункт прежнего плана</small>}
-      {row.reason && <p>{row.reason}</p>}
+      {['superseded','planned'].includes(s.status) ? <>
+        <small>{s.status==='superseded' ? 'Прежний план · шаг не выполнялся' : 'В плане'}</small>
+        <p>{row.task}</p>
+      </> : <>
       {row.task && row.task !== s.detail && <p className="step-task">{row.task}</p>}
-      {row.kind==='branch' ? <>
-        <p>{s.finding || s.detail}</p>
-        {row.before.length > 0 && <details className="flow-detail"><summary>Прежняя ветка</summary>
-          <TaskList items={row.before.map(r=>({task:r.task,tool:r.tool}))}/></details>}
-        <details className="flow-detail" open><summary>Дальше по плану</summary><TaskList items={s.remaining}/></details>
-      </> : row.kind==='plan' && s.remaining ?
+      {row.kind==='plan' && s.remaining ?
         <TaskList items={s.remaining}/> :
         <p>{s.detail || (row.kind==='plan' ? 'Агент выбирает инструменты и порядок работы.' : s.status === 'active' ? 'Выполняется запрос.' : '')}</p>}
       {s.outcome === 'error' && <small className="correction">Требуется исправление</small>}
@@ -77,11 +87,85 @@ function RowDetails({ row, steps, renderDetails }) {
       {row.review?.status==='active' && <p>Агент сверяет результат с целью и выбирает следующий шаг.</p>}
       {row.children.length > 0 && <details className="flow-detail"><summary>Этапы поиска</summary>
         <SearchFlow steps={row.children} renderDetails={renderDetails} /></details>}
-      {data ? <details className="flow-detail"><summary>{s.analysis?'Код и данные':'Данные шага'}</summary>{renderDetails(s)}</details> : null}
+      {data ? <details className="flow-detail"><summary>{s.analysis?'Код и данные':s.action==='search'?'Результат поиска':'Данные шага'}</summary>{renderDetails(s)}</details> : null}
       {['answer','finish'].includes(s.action || s.id) && context && <details className="flow-detail"><summary>{context.title}</summary>{renderDetails(context)}</details>}
       {row.unfinished?.length > 0 && <details className="flow-detail"><summary>Невыполненные пункты</summary><TaskList items={row.unfinished.map(r=>r.task)}/></details>}
+      </>}
     </div>
   </div>;
+}
+
+function FlowLayout({rail, children}) {
+  const layout = useRef(null);
+  const drag = useRef(null);
+  const min = 29, max = 65;
+  const [width, setWidth] = useState(()=>{
+    try {
+      const saved = Number(localStorage.getItem('trace-tree-width'));
+      if (saved>=min && saved<=max) return saved;
+    } catch {}
+    return 42;
+  });
+  const change = value => setWidth(Math.min(max, Math.max(min, Math.round(value))));
+  const save = () => { try { localStorage.setItem('trace-tree-width', String(width)); } catch {} };
+  return <div ref={layout} className="flow-layout" style={{'--rail-width':width+'%'}}>
+    {rail}
+    <div className="flow-divider" role="separator" tabIndex={0} aria-orientation="vertical" aria-label="Ширина дерева"
+      aria-valuemin={min} aria-valuemax={max} aria-valuenow={width} aria-valuetext={width+'%'}
+      onPointerDown={e=>{
+        if (e.button!==0 || !e.isPrimary) return;
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.current = {start:e.clientX, width, id:e.pointerId};
+      }}
+      onPointerMove={e=>{
+        if (drag.current?.id===e.pointerId)
+          change(drag.current.width + 100*(e.clientX-drag.current.start)/layout.current.clientWidth);
+      }}
+      onLostPointerCapture={()=>{ drag.current=null; save(); }}
+      onKeyDown={e=>{
+        const next = {ArrowLeft:width-2, ArrowRight:width+2, Home:min, End:max}[e.key];
+        if (next!=null) { e.preventDefault(); change(next); }
+      }} onKeyUp={save}/>
+    {children}
+  </div>;
+}
+
+function FlowRail({rows, running, selected, onSelect}) {
+  // Align each former route with the steps that replaced it. Leave room in the
+  // side lane before drawing another fork, even when successive actions replan.
+  let nextRow = 1, sideEnd = 0;
+  const trunk = rows.map(row=>{
+    const y = row.formerBranches?.length ? Math.max(nextRow, sideEnd+1) : nextRow;
+    nextRow = y+1;
+    const branches = (row.formerBranches || []).map(branch=>{
+      const start = Math.max(y, sideEnd+1);
+      sideEnd = start+branch.rows.length;
+      return {...branch,start};
+    });
+    return {row,y,branches,split:y<=sideEnd};
+  });
+  const node = (row, position, classes) => {
+    const s = row.step;
+    const state = row===running ? 'active' : s.outcome==='error' ? 'error' : s.status;
+    const label = s.id==='question'?'Вопрос':s.title;
+    const hint = {active:'В работе',planned:'В плане',superseded:'Шаг не выполнялся',error:'Требует исправления',done:'Завершено'}[state];
+    return <li key={row.key} className={'flow-row '+classes} style={position} data-state={state}>
+      <button type="button" aria-pressed={selected?.key===row.key} aria-current={row===running?'step':undefined}
+        aria-label={label} aria-description={hint} title={[hint,row.task || label].filter(Boolean).join(' · ')}
+        onClick={()=>onSelect(row.key)}><i className="flow-mark" aria-hidden="true"/><span>{label}</span></button>
+    </li>;
+  };
+  return <nav className="flow-rail" aria-label="Выполненные шаги"><ol>
+    {trunk.map(({row,y,branches,split},i)=><React.Fragment key={row.key}>
+      {node(row,{gridColumn:split?'1':'1 / -1',gridRow:y+' / '+(trunk[i+1]?.y || y+1)},
+        (i<trunk.length-1?'linked ':'')+(branches.length?'junction':''))}
+      {branches.map(branch=><React.Fragment key={branch.key}>
+        <li className="branch-caption" style={{gridColumn:2,gridRow:branch.start}}>Прежний план</li>
+        {branch.rows.map((former,j)=>node(former,{gridColumn:2,gridRow:branch.start+j+1},
+          'former'+(j<branch.rows.length-1?' linked':'')))}
+      </React.Fragment>)}
+    </React.Fragment>)}
+  </ol></nav>;
 }
 
 export function FlowView({ steps = [], live, renderDetails }) {
@@ -93,9 +177,12 @@ export function FlowView({ steps = [], live, renderDetails }) {
   const active = live && steps.filter(s=>s.status==='active').at(-1);
   const running = active && rows.find(r=>r.step.id===active.id || r.review?.id===active.id ||
     r.children.some(c=>c.id===active.id));
-  const selected = rows.find(r=>r.key===pinned) || running || rows.filter(r=>r.step.status!=='planned').at(-1);
+  const selected = rows.find(r=>r.key===pinned) ||
+    rows.flatMap(r=>(r.formerBranches || []).flatMap(b=>b.rows)).find(r=>r.key===pinned) ||
+    running || rows.filter(r=>r.step.status!=='planned').at(-1);
   const finished = steps.find(s=>s.id==='answer');
-  const status = live ? (active?.title || (finished ? 'Сохраняем ответ' : rows.length ? 'Продолжаем работу' : 'Принимаем вопрос')) :
+  const activeTitle = active && /(?:^|-)vectors$/.test(active.id) ? 'По смыслу' : active?.title;
+  const status = live ? (activeTitle || (finished ? 'Сохраняем ответ' : rows.length ? 'Продолжаем работу' : 'Принимаем вопрос')) :
     (finished?.outcome==='partial' ? 'Завершено с ограничениями' : 'Завершено');
   return <section className={'trace'+(live?' live':'')} aria-label="Ход поиска">
     <header className="flow-heading">
@@ -107,27 +194,9 @@ export function FlowView({ steps = [], live, renderDetails }) {
     </header>
     {expanded && <>
       {plans[0]?.goal && <div className="flow-goal"><small>Цель</small><strong>{plans[0].goal}</strong></div>}
-      {rows.length>0 && <div className="flow-layout">
-        <nav className="flow-rail" aria-label="Выполненные шаги"><ol>
-          {rows.map(r=>{
-            const s = r.step;
-            const isActive = running===r;
-            const state = isActive ? 'active' : s.outcome==='error' ? 'error' : s.status;
-            const label = s.id==='question'?'Вопрос':s.title;
-            const stateText = {active:'В работе',planned:'В плане',superseded:'Прежний план',error:'Требует исправления',done:'Завершено'}[state];
-            return <li key={r.key} className={'flow-row'+(r.former?' former':'')+(r.kind==='branch'?' fork':'')+(r.nextBranch?' new-branch':'')}
-              style={{'--branch-depth':r.depth || 0}} data-state={state}>
-              {r.firstFormer && <small className="branch-caption">Прежний план</small>}
-              {r.nextBranch && <small className="branch-caption">Новая ветка</small>}
-              <button type="button" aria-pressed={selected?.key===r.key} aria-current={isActive?'step':undefined}
-                aria-label={label} aria-description={stateText} title={(stateText || '')+' · '+(r.task || label)} onClick={()=>setPinned(r.key)}>
-                <i className="flow-mark" aria-hidden="true"/><span>{label}</span>
-              </button>
-            </li>;
-          })}
-        </ol></nav>
+      {rows.length>0 && <FlowLayout rail={<FlowRail rows={rows} running={running} selected={selected} onSelect={setPinned}/>}>
         {selected && <RowDetails key={selected.key} row={selected} steps={steps} renderDetails={renderDetails}/>}
-      </div>}
+      </FlowLayout>}
     </>}
   </section>;
 }

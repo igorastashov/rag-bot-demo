@@ -3,14 +3,6 @@ import { flushSync } from 'react-dom';
 import { PageReading } from './DocumentMarkdown';
 import { FlowView } from './Flow';
 
-const metrics = {
-  l2: 'Квадрат расстояния L2 · ближе к нулю — ближе по смыслу',
-  cosine: 'Косинусное расстояние · меньше — ближе',
-  ip: 'Расстояние по скалярному произведению · меньше — ближе',
-  bm25: 'BM25 в SQLite · меньше — выше в выдаче',
-  rrf: 'RRF · выше у фрагментов с лучшими позициями в списках',
-};
-
 function sourceLabel(ref) {
   const page = ref.page ? ' · стр. ' + ref.page : '';
   return ref.name + page + (ref.kind === 'page' ? ' · ' + ref.region_label :
@@ -20,7 +12,7 @@ function sourceLabel(ref) {
 function Hits({ hits, onSource }) {
   return <ol className="hit-list">{hits.map((hit, i) => <li key={i}>
     <button className="source-link" onClick={() => onSource(hit)}>{sourceLabel(hit)}</button>
-    {hit.score != null && <span className="score"> · {Number(hit.score.toPrecision(5))}</span>}
+    {hit.score != null && <small className="score">Оценка {Number(hit.score.toPrecision(5)).toLocaleString('ru',{maximumSignificantDigits:5})}</small>}
     {hit.selected != null && <small>{hit.selected ? 'В контексте' : 'Вне контекста'}</small>}
     {hit.preview && <p>{hit.preview}</p>}
   </li>)}</ol>;
@@ -38,11 +30,16 @@ export function Sources({ sources = [], answer = '', onSource }) {
 
 export function TraceView({ steps = [], live = false, onSource }) {
   return <FlowView steps={steps} live={live} renderDetails={step=><>
-    {step.metric && <p>{metrics[step.metric] || step.metric}</p>}
-    {step.queries?.map((q,i)=><div className="step-reading" key={i}><PageReading text={q} /></div>)}
+    {/(?:^|-)queries$/.test(step.id) && step.queries ?
+      <ol className="search-queries">{step.queries.map((q,i)=><li key={i}>{q}</li>)}</ol> :
+      step.queries?.map((q,i)=><div className="step-reading" key={i}><PageReading text={q} /></div>)}
     {step.analysis && <><pre>{step.analysis.code}</pre><p>{step.analysis.values.join(' · ')} {step.analysis.unit}</p></>}
     {(step.calculation || step.analysis)?.operands.map((op,i)=><p key={i}>{op.ref} · {op.quote}</p>)}
-    {step.groups?.map((g,i)=><details key={i} className="hit-group"><summary>{g.query} · {g.hits.length}</summary><Hits hits={g.hits} onSource={onSource}/></details>)}
+    {step.metric==='bm25' && step.groups?.length>0 && <p>Ищем фрагменты хотя бы с одним словом из формулировки.</p>}
+    {step.groups?.map((g,i)=><details key={i} className="hit-group">
+      <summary>{i+1}. {g.terms ? (g.terms.join(' · ') || 'Нет поисковых слов') : g.query} <small>Фрагментов: {g.hits.length}</small></summary>
+      {g.hits.length>0 && <Hits hits={g.hits} onSource={onSource}/>}
+    </details>)}
     {step.hits && <Hits hits={step.hits} onSource={onSource} />}
   </>} />;
 }

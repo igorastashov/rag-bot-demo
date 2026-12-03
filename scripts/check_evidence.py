@@ -74,6 +74,9 @@ async def check(url):
                     "rerank", "context", "answer"} <= set(trace)
             assert all(step["status"] == "done" for step in trace.values())
             assert trace["lexical"]["groups"][0]["hits"] and trace["semantic"]["groups"][0]["hits"]
+            assert all(group["terms"] for group in trace["lexical"]["groups"])
+            assert trace["vectors"]["vector_count"] == len(trace["queries"]["queries"])
+            assert trace["vectors"]["dimension"] > 0
             assert trace["context"]["hits"] == result["sources"]
             assert all(r["document_id"] == docs[pdf.name] for r in result["sources"])
             full = await (await page.request.get(f"{path}/documents/{docs[pdf.name]}/text")).json()
@@ -90,10 +93,17 @@ async def check(url):
             rail = answer.get_by_role("navigation", name="Выполненные шаги")
             await rail.get_by_role("button", name="Поиск в документах").first.click()
             await answer.get_by_text("Этапы поиска", exact=True).click()
+            await answer.get_by_role("button", name="Поисковые формулировки").click()
+            await expect(answer.locator(".search-queries li")).to_have_text(trace["queries"]["queries"])
             branches = answer.locator(".search-fork")
             for method in ("По словам", "По смыслу"):
                 await branches.get_by_role("button", name=method).click()
                 await expect(answer.locator(".flow-panel .hit-group").first).to_be_visible()
+                if method == "По словам":
+                    terms = trace["lexical"]["groups"][0]["terms"]
+                    await expect(answer.locator(".hit-group summary").first).to_contain_text(" · ".join(terms))
+                else:
+                    await expect(answer.locator(".flow-panel")).to_contain_text(f'размерность: {trace["vectors"]["dimension"]}')
             await answer.get_by_role("button", name="Повторный отбор").click()
             await expect(answer.locator(".flow-panel")).to_contain_text(trace["rerank"]["detail"])
             n = next(n for n in cited if result["sources"][n-1]["page"] == 3)
