@@ -123,7 +123,7 @@ def run(sid, question, docs, history, trace, k):
             hints = locate_numbers(sid, doc.id, question)
             if hints:
                 catalog[alias]["совпадения чисел из вопроса на страницах PDF"] = hints
-    sources, observations, calculations, seen = [], [], {}, set()
+    sources, observations, calculations, seen = [], [], {}, {}
     analyses = []
     goal, remaining, previous = "", [], None
     can_analyze = analysis_client.available()
@@ -207,7 +207,10 @@ def run(sid, question, docs, history, trace, k):
                      change=decision.change if previous else "initial",
                      verdict=decision.review if previous else "initial", finding=decision.finding if previous else "",
                      code=None, python_phase=None)
-        signature = action.model_dump_json()
+        # The same draft can become verifiable after a tool supplies missing
+        # evidence. Other tool calls are scoped to the immutable selection.
+        context_version = (len(sources), len(calculations), len(analyses)) if isinstance(action, Finish) else ()
+        signature = (action.model_dump_json(), context_version)
         titles = {Search: "Поиск в документах", ReadPage: "Чтение оригинала", Calculate: "Расчёт",
                   PythonAnalysis: "Анализ в Python", Finish: "Проверка ответа"}
         title = next(label for cls, label in titles.items() if isinstance(action, cls))
@@ -218,8 +221,8 @@ def run(sid, question, docs, history, trace, k):
         previous = key
         try:
             if signature in seen:
-                raise ValueError("Такое действие уже выполнено. Уточните запрос, страницу или завершите ответ.")
-            seen.add(signature)
+                raise ValueError(seen[signature])
+            seen[signature] = "Такое действие уже выполнено. Уточните запрос, страницу или завершите ответ."
             if isinstance(action, Search):
                 trace.steps[key]["detail"] = action.query
                 trace.emit(trace.steps[key].copy())
@@ -298,7 +301,13 @@ def run(sid, question, docs, history, trace, k):
                 if "original_page" in requirements and any(d.pages for d in docs) and not viewed and not any(o.get("error") and o.get("tool") == "read_page" for o in observations):
                     raise ValueError("Для ответа сначала откройте страницу с рисунком или таблицей")
                 if viewed and citations and not any(sources[n-1].get("kind") == "page" for n in citations):
-                    raise ValueError("Добавьте ссылку из реестра на прочитанный оригинал рисунка или таблицы")
+                    cited_pages = {(sources[n-1]["document_id"], sources[n-1].get("page")) for n in citations}
+                    originals = [s["number"] for s in sources if s.get("kind") == "page" and s.get("region") == "full"
+                                 and (s["document_id"], s.get("page")) in cited_pages]
+                    if not originals:
+                        raise ValueError("Добавьте ссылку из реестра на прочитанный оригинал рисунка или таблицы")
+                    citations.extend(originals)
+                    action = action.model_copy(update={"answer": action.answer + "\n\n" + " ".join(f"[{n}]" for n in originals)})
                 page_links = re.findall(r"стр(?:аниц[аеуы])?\.?\s*(\d+)(?:\s*PDF)?[\s)*,:]*\[(\d+)\]", action.answer, re.I)
                 for page_num, number in page_links:
                     if sources[int(number)-1].get("page") != int(page_num):
@@ -345,6 +354,7 @@ def run(sid, question, docs, history, trace, k):
                 break
             observations.append({"tool": action.tool_name, "arguments": action.model_dump(), "result": result})
         except (ValueError, ArithmeticError) as exc:
+            seen[signature] = str(exc)
             if isinstance(action, PythonAnalysis):
                 last_python_error = key
                 trace.finish(key, str(exc), outcome="error", python_phase="error")

@@ -47,5 +47,35 @@ def check():
     print("Rejected draft, feedback in next state, revised tool, accepted answer OK")
 
 
+def check_new_evidence():
+    doc = SimpleNamespace(id="route", name="Карта.pdf", pages=1)
+    draft = dict(answer="Переход занимает 8 минут [1].", facts=[], marks=[])
+    sequence = iter([("search", dict(query="время перехода")), ("finish", draft),
+                     ("read_page", dict(document="D1",page=1,region="full",focus="Проверить подпись")),
+                     ("finish", draft)])
+
+    def decide(messages, schema, **kwargs):
+        if schema is Verdict:
+            evidence = json.loads(messages[-1]["content"])
+            assert [s["номер"] for s in evidence["источники"]] == [1, 2]
+            return Verdict(decision="ok", finding="Подпись подтверждена на оригинале.")
+        tool, args = next(sequence)
+        return schema.model_validate(dict(goal="Прочитать подпись", requirements=["original_page"],
+            review="ok", change="continue", finding="", remaining=[dict(task="Проверить схему", tool=tool)],
+            function=dict(tool_name_discriminator=tool, **args)))
+
+    text = "Время перехода 8 минут"
+    hit = (dict(document_id=doc.id,name=doc.name,page=1,chunk_index=0),text)
+    page = dict(kind="page",page=1,region="full",visual=text,layout=text,text=text,reading_method="OCR")
+    trace = Trace(lambda _: None)
+    with patch.object(document_agent,"structured",decide), patch.object(document_agent,"retrieve",return_value=[hit]), \
+         patch.object(document_agent,"outline",return_value=({},{})), patch.object(document_agent,"inspect_page",return_value=page):
+        answer, sources = document_agent.run("unit","Сколько занимает переход?",[doc],[],trace,5)
+    assert trace.steps["tool-2"]["outcome"] == "error" and trace.steps["tool-4"]["verdict"] == "ok"
+    assert "[1]" in answer and "[2]" in answer and sources[1]["kind"] == "page"
+    print("Same draft rechecked after new evidence, with the inspected original cited")
+
+
 if __name__ == "__main__":
     check()
+    check_new_evidence()
