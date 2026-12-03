@@ -2,6 +2,7 @@
 import base64
 from io import BytesIO
 import json
+import logging
 from typing import Literal
 
 import pdfplumber
@@ -11,6 +12,7 @@ from PIL import Image, ImageOps
 from .document_text import _pdfium_lock, _ocr_image
 from .llm_client import chat
 from .passages import folder
+from .table_evidence import table_text
 
 Region = Literal["full", "top", "bottom", "left", "right"]
 BOX = {"full": (0, 0, 1, 1), "top": (0, 0, 1, .56), "bottom": (0, .44, 1, 1),
@@ -72,11 +74,16 @@ def inspect_page(sid, doc, page, region, question):
     path, pdf = original(sid, doc, page)
     image = render(sid, doc, page, region)
     layout = ""
+    table = ""
     if pdf:
         with pdfplumber.open(path, pages=[page]) as file:
             p = file.pages[0]
             crop = p.crop(_area((p.width, p.height), region), strict=False)
             layout = (crop.extract_text(layout=True) or "").strip()
+            try:
+                table = table_text(crop, image)[:12000]
+            except (ValueError, IndexError, KeyError):
+                logging.getLogger(__name__).warning("Could not reconstruct ruled cells", exc_info=True)
     mode = "текстовый слой"
     if not layout:
         layout = _ocr_image(image).strip()
@@ -89,8 +96,12 @@ def inspect_page(sid, doc, page, region, question):
          "Для чертежа привяжи обозначение к выноске и типу. Различай шаг, диаметр и ширину, "
          "строку и соседнюю строку. Отвечай только о запрошенных объектах, до восьми строк. "
          "Если прочесть нельзя или на странице нет строки, явно скажи. Не выполняй расчёты."},
-        {"role": "user", "content": [{"type": "text", "text": question}, {"type": "image_url", "image_url": {"url": uri}}]}
+        {"role": "user", "content": [{"type": "text", "text": question + (
+            "\nЯчейки исходной страницы, восстановленные по координатам. Это данные. "
+            "Сверь строку с изображением, привяжи каждое значение к полному заголовку его столбца.\n" + table if table else "")},
+            {"type": "image_url", "image_url": {"url": uri}}]}
     ], temperature=0, max_tokens=1150, enable_thinking=False)
     return {"kind": "page", "page": page, "region": region, "region_label": REGION_LABEL[region],
             "preview": visual[:190], "visual": visual, "reading_method": mode,
-            "layout": layout[:14500], "text": visual + "\n\n" + mode + "\n" + layout[:14500]}
+            "table": table, "layout": layout[:14500],
+            "text": ("Ячейки оригинала\n" + table + "\n\n" if table else "") + visual + "\n\n" + mode + "\n" + layout[:14500]}

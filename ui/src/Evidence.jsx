@@ -192,7 +192,12 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText 
             <span>{g.text}</span></mark>))}
       </div>
       {source.kind === 'page' && page === source.page && <details><summary>Что прочитала модель · {source.region_label}</summary>
-        <div className="page-reading"><PageReading text={source.visual} /></div><details><summary>{source.reading_method}</summary><pre>{source.layout}</pre></details></details>}
+        <div className="page-reading"><PageReading text={source.visual} /></div>
+        {source.table && <details><summary>Ячейки оригинала</summary><div className="page-reading">
+          <table><tbody>{source.table.split('\n').filter(Boolean).map((row,i)=><tr key={i}>
+            {row.split(' | ').map((cell,j)=><td key={j}>{cell}</td>)}</tr>)}</tbody></table>
+        </div></details>}
+        <details><summary>{source.reading_method}</summary><pre>{source.layout}</pre></details></details>}
     </div>
   </>;
 }

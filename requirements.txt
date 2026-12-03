@@ -9,6 +9,8 @@ torch==2.8.0
 sentencepiece
 chromadb
 pdfplumber
+numpy
+scipy
 python-docx>=1.2,<2
 striprtf>=0.0.29,<1
 neo4j

@@ -107,7 +107,7 @@ class EvidenceMark(Schema):
 class Finish(Schema):
     """Deliver a cited answer, an explicit lack of evidence, or a clarifying question."""
     tool_name: ClassVar[str] = "finish"
-    answer: str = Field(min_length=1, max_length=9500)
+    answer: str = Field(min_length=1, max_length=9500, description="User-facing answer in the language of the original question, with source references.")
     facts: list[Fact] = Field(max_length=4, description="Up to four cited subject-relation-object triples from the answer. Empty if insufficient evidence.")
     marks: list[EvidenceMark] = Field(max_length=12, description="Precise source phrases or cells to highlight on original pages.")
 
@@ -121,26 +121,61 @@ def compact(s):
     return " ".join(s.replace("−", "-").split()).casefold()
 
 
-def numeric(token, *, comma_groups=False):
+# Spaces can group integer digits. A space following a fractional part
+# separates two cells, even when the next cell begins with three digits.
+_DIGITS = r"(?:\d{1,3}(?:[ \u00a0\u202f]\d{3}(?!\d))+|\d+)(?:[.,'’]\d+)*"
+_NUMBERS = re.compile(rf"(?<!\d)(?:\([+−-]?{_DIGITS}\)|[+−-]?{_DIGITS})")
+
+
+def _source_grouping(tokens):
+    """Use the source's other printed numbers to disambiguate a single grouping mark."""
+    supported = set()
+    for group, decimal in ((",", "."), (".", ",")):
+        g, d = re.escape(group), re.escape(decimal)
+        grouped = rf"\d{{1,3}}(?:{g}\d{{3}})+"
+        if (any(re.fullmatch(grouped + d + r"\d+", t) or
+                (t.count(group) > 1 and re.fullmatch(grouped, t)) for t in tokens)
+            or (sum(bool(re.fullmatch(grouped, t)) for t in tokens) >= 2
+                and any(re.fullmatch(r"\d+" + d + r"\d{1,2}", t) for t in tokens)
+                and not any(re.fullmatch(r"\d+" + g + r"\d{1,2}", t) for t in tokens))):
+            supported.add(group)
+    return supported.pop() if len(supported) == 1 else None
+
+
+def numeric(token, *, grouping=None):
     raw = compact(token)
     accounting = raw.startswith("(") and raw.endswith(")")
     if accounting:
         raw = raw[1:-1].strip()
     raw = re.sub(r"^([+-])\s+", r"\1", raw)
-    if not re.fullmatch(r"[+-]?(?:\d{1,3}(?:[ ,]\d{3})+|\d+)(?:[.,]\d+)?", raw) or len(raw) > 35:
-        raise ValueError("Число не распознано. Скопируйте его из строки источника.")
-    raw = raw.replace(" ", "")
-    if ("," in raw and "." in raw) or raw.count(",") > 1:
-        raw = raw.replace(",", "")
-    elif "," in raw:
-        # For one comma and three digits the document locale is ambiguous.
-        if re.fullmatch(r"[+-]?\d{1,3},\d{3}", raw):
-            if not comma_groups:
+    invalid = "Число не распознано. Скопируйте его из строки источника."
+    if len(raw) > 35 or not raw:
+        raise ValueError(invalid)
+    sign = "-" if raw.startswith("-") or accounting else ""
+    raw = (raw[1:] if raw[0] in "+-" else raw).replace("’", "'")
+    if not re.fullmatch(r"\d+(?:[ .,']\d+)*", raw):
+        raise ValueError(invalid)
+    punctuation = [c for c in raw if c in ".,"]
+    decimal = None
+    if punctuation:
+        last = punctuation[-1]
+        if len(set(punctuation)) == 2 or " " in raw or "'" in raw:
+            decimal = last
+        elif len(punctuation) == 1 and not (
+                grouping == last and re.fullmatch(r"\d{1,3}[.,]\d{3}", raw)):
+            if last == "," and grouping is None and re.fullmatch(r"\d{1,3},\d{3}", raw):
                 raise ValueError("Неоднозначный разделитель тысяч. Используйте строку с однозначной записью числа.")
-            raw = raw.replace(",", "")
-        else:
-            raw = raw.replace(",", ".")
-    return Decimal(("-" if accounting else "") + raw)
+            decimal = last
+    integer, fraction = raw, ""
+    if decimal:
+        integer, fraction = raw.rsplit(decimal, 1)
+        if decimal in integer or not fraction.isdecimal():
+            raise ValueError(invalid)
+    if not integer.isdecimal():
+        if not re.fullmatch(r"\d{1,3}([ .,'])\d{3}(?:\1\d{3})*", integer):
+            raise ValueError(invalid)
+        integer = re.sub(r"\D", "", integer)
+    return Decimal(sign + integer + ("." + fraction if fraction else ""))
 
 
 def _operand(op, sources, calculations, question):
@@ -155,36 +190,34 @@ def _operand(op, sources, calculations, question):
         body = src.get("layout", src["text"])
     else:
         raise ValueError("Неизвестная ссылка на операнд")
-    # A single comma followed by three digits is ambiguous. Resolve it only
-    # when other numbers in this source demonstrate the grouping convention.
-    comma_groups = bool(re.search(r"\b\d{1,3}(?:,\d{3}){2,}\b|\b\d{1,3},\d{3}\.\d+\b", body) or
-        (re.search(r"\b\d+\.\d{1,2}\b", body) and len(re.findall(r"\b[1-9]\d{0,2},\d{3}\b", body)) >= 2
-         and not re.search(r"\b\d+,\d{1,2}\b", body)))
-    target = numeric(op.value, comma_groups=comma_groups)
-    unsigned = r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d,])|\d{1,3}(?:[ \u00a0\u202f]\d{3}(?!\d))+(?:[.,]\d+)?|\d+(?:[,.]\d+)?)"
-    pattern = rf"(?<![\d.,])(?:\([+-]?{unsigned}\)|[+−-]?{unsigned})"
+    # Tokenize first. A prefix of a grouped amount must never become an operand.
+    tokens = list(_NUMBERS.finditer(body))
+    grouping = _source_grouping([m[0].strip("()+−-") for m in tokens])
+    target = numeric(op.value, grouping=grouping)
     matches = []
-    for m in re.finditer(pattern, body):
+    for m in tokens:
         try:
-            if numeric(m[0], comma_groups=comma_groups) == target:
+            if numeric(m[0], grouping=grouping) == target:
                 matches.append(m)
         except ValueError:
             continue
-    exact = []
+    rows = []
     for m in matches:
         start = body.rfind("\n", 0, m.start()) + 1
         end = body.find("\n", m.end())
-        line = body[start:end if end >= 0 else len(body)].strip()
-        if compact(op.quote) in compact(line):
-            exact.append((m, line))
-    if exact:
-        m, line = exact[0]
-    elif len(matches) == 1:
-        m = matches[0]
-        line = body[m.start():m.end()]
+        rows.append((m, start, len(body) if end < 0 else end))
+    quote = compact(op.quote)
+    exact = [(m, start, end) for m, start, end in rows if quote in compact(body[start:end])]
+    if len({(start, end) for _, start, end in exact}) == 1:
+        m, start, end = exact[0]
+    elif len(rows) == 1 and quote not in compact(body):
+        # A paraphrased caption can resolve to a unique printed number. Keep
+        # the actual source line so its label and period remain inspectable.
+        m, start, end = rows[0]
     else:
         raise ValueError(f"Значение {op.value} в {op.ref} отсутствует либо неоднозначно. Выберите строку из текста/OCR.")
-    return target, {"ref": op.ref, "value": m[0], "quote": line[:320] if len(line) <= 320 else m[0]}
+    start = max(start, m.end()-320, min(m.start()-140, end-320))
+    return target, {"ref": op.ref, "value": m[0], "quote": body[start:min(end, start+320)].strip()}
 
 
 def operand_sources(ref, calculations):

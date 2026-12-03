@@ -27,6 +27,50 @@ SETS = {
         ("policy", "Кому сообщать о потере пропуска днём?"), ("follow", "А после шести вечера?")]),
 }
 
+def check_nominal_pairs(body):
+    """Check explicit condition/value pairs. Ambiguous prose needs manual review."""
+    text = re.sub(r"(?<=\d),(?=\d)", ".", body.upper().replace("Н", "H").replace("**", ""))
+    amounts = re.compile(r"(?<!\d)14\.(?:43|50?)(?!\d)")
+    grades = re.compile(r"[4567]([HG])")
+    pairs = set()
+
+    def bind(labels, values):
+        families = set(grades.findall(labels))
+        numbers = {Decimal(n) for n in amounts.findall(values)}
+        if families and "ОТКЛ" not in labels:
+            stated = {Decimal(v) for v in re.findall(r"(?<![\d.,+−-])(\d+(?:\.\d+)?)\s*[*_]*\s*ММ\b", values)}
+            assert stated <= {Decimal("14.43"), Decimal("14.50")}, "other stated nominal diameter requires review"
+        if len(families) == len(numbers) == 1:
+            pairs.add((families.pop(), numbers.pop()))
+
+    headers = None
+    for line in text.splitlines():
+        if "СВЕРЛ" in line:
+            headers = None
+            continue
+        if "|" in line:
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+                continue
+            if any(grades.search(cell) for cell in cells) and not amounts.search(line):
+                headers = cells
+            elif headers and len(cells) == len(headers):
+                for heading, value in zip(headers, cells):
+                    bind(heading, value)
+            bind(line, line)
+        else:
+            headers = None
+            # Split between two complete claims. Semicolons can also simply
+            # separate grades sharing a single value, so keep that case whole.
+            if len(set(amounts.findall(line))) <= 1:
+                bind(line, line)
+            else:
+                for clause in re.split(r";|\s+А ДЛЯ\s+|,\s*(?=ДЛЯ\b)", line):
+                    bind(clause, clause)
+    assert pairs == {("H", Decimal("14.43")), ("G", Decimal("14.50"))}, (
+        f"nominal diameter/tolerance pairs require review: {sorted(pairs)}")
+
+
 def assess(case, answer):
     steps = answer["trace"]
     body = answer["content"]
@@ -36,11 +80,27 @@ def assess(case, answer):
     assert steps[-1].get("outcome") == "verified", "unfinished answer"
     cited = [sources[n-1] for n in citations]
     if case in ("mts", "revenue"):
-        target = Decimal("97.7" if case == "mts" else "33207")
-        actual = [s["calculation"]["value"] for s in steps if s.get("calculation")]
-        assert target in map(Decimal, actual), "incorrect or missing sourced calculation"
-        plain = re.sub(r"[\s,\u00a0]", "", body) if case == "revenue" else body.replace(",", ".")
-        assert str(target) in plain and cited, "missing result or citation"
+        is_mts = case == "mts"
+        expected = ["703,7", "606,0"] if is_mts else ["245,122", "211,915"]
+        target = Decimal("97.7" if is_mts else "33207")
+        file = "МТС — Годовой отчёт 2024 — выбранные страницы.pdf" if is_mts else "Microsoft FY2024.txt"
+        assert cited and all(s["name"] == file for s in cited), "wrong financial source"
+        calc = next((s["calculation"] for s in reversed(steps) if s.get("calculation")), {})
+        assert calc and Decimal(calc["value"]) == target and "−" in calc.get("expression", ""), "wrong calculation"
+        ops = calc.get("operands", [])
+        assert [o["value"] for o in ops] == expected, "wrong operands or period order"
+        for op in ops:
+            assert re.fullmatch(r"S[1-9]\d*", op["ref"]) and int(op["ref"][1:]) in citations, "uncited operand"
+            source = sources[int(op["ref"][1:])-1]
+            assert op["quote"] and op["value"] in op["quote"] and op["quote"] in source.get("text",""), "unsupported quote"
+        number = r"(?<![\d.,])\d{1,3}(?:[ ,\u00a0\u202f]\d{3})+(?:\.\d+)?|(?<![\d.,])\d+(?:[.,]\d+)?"
+        unit = r"млрд\s*(?:руб|₽)" if is_mts else r"(?:USD\s*millions?|(?:million|млн)\s*(?:USD|US dollars?|доллар)|million\b)"
+        amounts = re.findall(r"(" + number + r")\s*[*_]*\s*(?:" + unit + ")", body, re.I)
+        def amount(token):
+            compact = re.sub(r"\s", "", token)
+            return Decimal(compact.replace(",", "." if is_mts else ""))
+        printed = {amount(token) for token in amounts}
+        assert target in printed and printed <= {target, *map(amount, expected)}, "answer amount/unit requires review"
     elif case == "chart":
         analysis = next((s["analysis"] for s in steps if s.get("analysis", {}).get("png")), {})
         assert list(map(Decimal, analysis.get("values", []))) == [-3, 3, -9, 9], "unexpected plotted series"
@@ -50,9 +110,13 @@ def assess(case, answer):
         assert re.search(r"давлен", body, re.I) and re.search(r"нет|не |отсутств|недостат", body, re.I), "missing abstention"
         assert not re.search(r"\d[\d,.]*\s*(?:к?па|мм рт|атм)", body, re.I), "invented pressure"
     elif case == "thread":
-        assert any(s.get("page")==3 and "19257" in s["name"] for s in cited), "missing general table citation"
-        assert re.search(r"14[.,]43\b", body) and re.search(r"14[.,]50?\b", body), "missing second tolerance case"
-        assert re.search(r"[67]G",body,re.I) and re.search(r"[4567][HН]",body,re.I), "missing tolerance groups"
+        original = next((s for s in cited if s.get("page")==3 and s.get("kind")=="page" and "19257" in s["name"]), {})
+        assert original, "missing visual citation to the general table"
+        table = [row.split(" | ") for row in original.get("table","").splitlines()]
+        source_row = next((row for row in table if row[:2]==["16","1,5"]), [])
+        assert source_row[2:4]==["14,43","14,50"], "original row not reproduced"
+        assert "6Н" in table[0][2] and "6G" in table[0][3] and "Номин." in table[0][3], "incorrect column headings"
+        check_nominal_pairs(body)
         assert "МТС" not in body, "previous topic leaked"
     elif case == "scope":
         assert re.search(r"\b5(?:[,.]0+)?\b", body) and "270" in body and any(s.get("page")==3 for s in cited), "range/source"
