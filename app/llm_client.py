@@ -18,7 +18,7 @@ _client = OpenAI(
 )
 
 
-def structured(messages, schema, max_tokens=3000, *, on_code=None):
+def structured(messages, schema, max_tokens=3000, *, on_code=None, timeout=None):
     request = dict(
         model=_settings.llm_model_name, messages=messages, temperature=0, max_tokens=max_tokens,
         response_format={"type": "json_schema", "json_schema": {
@@ -26,7 +26,8 @@ def structured(messages, schema, max_tokens=3000, *, on_code=None):
         extra_body={"chat_template_kwargs": {"enable_thinking": False}},
     )
     if on_code is None:
-        response = _client.with_options(timeout=100, max_retries=1).chat.completions.create(**request)
+        response = _client.with_options(timeout=100 if timeout is None else timeout,
+                                        max_retries=1 if timeout is None else 0).chat.completions.create(**request)
         return schema.model_validate_json(response.choices[0].message.content or "")
     content, shown, last = "", "", 0
     stream = _client.with_options(timeout=httpx.Timeout(40, connect=8), max_retries=0).chat.completions.create(

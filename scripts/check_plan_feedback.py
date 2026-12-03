@@ -8,7 +8,7 @@ from unittest.mock import patch
 from httpx import ReadTimeout
 
 from app import document_agent, passages
-from app.agent_tools import Finish, Verdict
+from app.agent_tools import Finish, MissingOperand, Operand, Verdict, _operand
 from app.retrieval import Trace
 
 
@@ -151,7 +151,53 @@ def check_missing_operands():
         answer, _ = document_agent.run("test","На сколько выросло время цикла?",[doc],[],trace,5)
     assert answer == "Рост составил 4 минуты [2]."
     assert trace.steps["tool-3"]["outcome"] == "error" and trace.steps["tool-5"]["calculation"]["value"] == "4"
+    assert trace.steps["tool-3"]["operand"] == dict(ref="S1", quote="Март 16 минут", value="16")
     print("Two missing-operand failures require new evidence before the next calculation")
+
+
+def check_wrapped_quote():
+    body = "К апрелю 27 мест\nподготовили для группы.\nВ резерв передали 18 мест."
+    quote = "27 мест подготовили для группы"
+    def operand(value):
+        return _operand(Operand(ref="S1", value=value, quote=quote), [dict(text=body)], {}, "")
+    value, proof = operand("27")
+    assert value == 27 and proof["quote"] == "27 мест\nподготовили для группы"
+    for wrong in ("18", "7"):
+        try:
+            operand(wrong)
+        except MissingOperand:
+            continue
+        raise AssertionError(f"Accepted neighbour or partial token {wrong}")
+    print("Wrapped exact quote accepts only the enclosed full number")
+
+
+def check_final_budget(elapsed, expect_verified):
+    doc = SimpleNamespace(id="store", name="Склад.txt", pages=None)
+    now = [100.]
+    calls = []
+    def retrieve(*args):
+        now[0] += elapsed
+        return [(dict(document_id=doc.id, name=doc.name, page=None, chunk_index=0), "Коробки хранятся в подвале.")]
+    def route(messages, schema, **kwargs):
+        if schema in (Finish, Verdict):
+            calls.append((schema, kwargs["timeout"]))
+            now[0] += 20
+            if schema is Finish:
+                return Finish(answer="В подвале [1].", marks=[], facts=[])
+            return Verdict(decision="ok", finding="Место подтверждено складской ведомостью.")
+        return schema.model_validate(dict(goal="Установить место хранения", review="initial", change="initial", finding="",
+            remaining=[dict(task="Найти место хранения", tool="search")],
+            function=dict(tool_name_discriminator="search", query="место хранения")))
+    trace = Trace(lambda _: None)
+    with patch.object(document_agent, "structured", route), patch.object(document_agent, "retrieve", retrieve), \
+         patch.object(document_agent, "monotonic", lambda: now[0]):
+        answer, _ = document_agent.run("test", "Где хранятся коробки?", [doc], [], trace, 5)
+    if expect_verified:
+        assert calls == [(Finish, 59), (Verdict, 39)] and answer == "В подвале [1]."
+    else:
+        assert all(schema is not Verdict for schema, _ in calls) and "В подвале" not in answer
+        assert len(calls) == (0 if elapsed >= 420 else 1) and "время" in answer
+    print("Finalization clock", elapsed, "seconds, verified:", expect_verified)
 
 
 if __name__ == "__main__":
@@ -160,3 +206,7 @@ if __name__ == "__main__":
     check_row_boundaries()
     check_selection_fallback()
     check_missing_operands()
+    check_wrapped_quote()
+    check_final_budget(361, True)
+    check_final_budget(410, False)
+    check_final_budget(450, False)

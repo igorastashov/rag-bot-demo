@@ -39,6 +39,11 @@ class Operand(Schema):
 class MissingOperand(ValueError):
     """An operand needs a different or more complete source."""
 
+    def __init__(self, operand):
+        self.operand = operand
+        super().__init__(f"Значение {operand.value} в {operand.ref} отсутствует либо неоднозначно. "
+                         "Откройте исходную страницу с полной строкой или найдите другой фрагмент.")
+
 
 class Calculate(Schema):
     """Compute from two source-linked operands. percent computes 100 * left / right."""
@@ -214,13 +219,22 @@ def _operand(op, sources, calculations, question):
     exact = [(m, start, end) for m, start, end in rows if quote in compact(body[start:end])]
     if len({(start, end) for _, start, end in exact}) == 1:
         m, start, end = exact[0]
-    elif len(rows) == 1 and quote not in compact(body):
+    elif quote in compact(body):
+        # PDF prose often wraps in the middle of a sentence. Bind the printed
+        # token to the actual quote span, never to the neighbouring line.
+        pattern = r"\s+".join(re.escape(word) for word in quote.split())
+        found = [(m, excerpt) for excerpt in re.finditer(pattern, body.replace("−", "-"), re.I)
+                 for m in matches if excerpt.start() <= m.start() and m.end() <= excerpt.end()]
+        if len(found) != 1:
+            raise MissingOperand(op)
+        m, excerpt = found[0]
+        return target, {"ref": op.ref, "value": m[0], "quote": body[excerpt.start():excerpt.end()]}
+    elif len(rows) == 1:
         # A paraphrased caption can resolve to a unique printed number. Keep
         # the actual source line so its label and period remain inspectable.
         m, start, end = rows[0]
     else:
-        raise MissingOperand(f"Значение {op.value} в {op.ref} отсутствует либо неоднозначно. "
-                             "Откройте исходную страницу с полной строкой или найдите другой фрагмент.")
+        raise MissingOperand(op)
     start = max(start, m.end()-320, min(m.start()-140, end-320))
     return target, {"ref": op.ref, "value": m[0], "quote": body[start:min(end, start+320)].strip()}
 

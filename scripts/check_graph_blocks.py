@@ -72,9 +72,18 @@ def check():
             try:
                 graph._extract_block(key,{**doc,"name":"Документ"},first_batch,failed_cache)
             except ValueError:
-                assert broken.call_count == 3 and not list(failed_cache.iterdir())
+                assert broken.call_count == 4 and not list(failed_cache.iterdir())
             else:
                 raise AssertionError("Malformed output was counted as a completed block")
+        def addressless(messages, schema, **_kwargs):
+            if schema is not graph.Claims:
+                raise ValueError("Incorrect address from the model")
+            return graph.Claims(relations=[graph.Claim(source="Проект",target="Исполнитель",relation="поручен")])
+        with patch.object(graph,"structured",addressless):
+            rows = graph._extract_block(key,{**doc,"name":"Документ"},first_batch,failed_cache)
+            for *_,ref in rows:
+                assert ref["anchors"] == [text[slice(*ref["span"])]]
+                assert ref["span"][1]-ref["span"][0] <= 840
     words = [(w, .1, .1, .2, .2) for w in
              "Совет директоров Другая колонка Совет директоров Текст рядом утвердил программу развития".split()]
     with patch.object(page_marks, "page_words", return_value=words):
