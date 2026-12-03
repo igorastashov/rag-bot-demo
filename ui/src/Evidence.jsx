@@ -50,13 +50,15 @@ function TextWithMarks({ data, source, context, activeRef, uniqueDocument }) {
   const samePage = data.chunks.filter(c => c.page === (source.page ?? null) && c.start >= 0);
   const legacy = source.chunk_index == null;
   const inferred = legacy && uniqueDocument && samePage.length === 1 ? samePage[0] : null;
-  const stored = inferred || data.chunks.find(c => c.seq === source.chunk_index && c.start >= 0);
+  const spanOf = ref => ref.context_span ? {start:ref.context_span[0], stop:ref.context_span[1]} :
+    data.chunks.find(c => c.seq === ref.chunk_index && c.start >= 0);
+  const stored = inferred || spanOf(source);
   const active = stored && (!source.text || slice(stored.start, stored.stop) === source.text) ? stored : null;
   const page = samePage[0];
   const exact = source.kind === 'graph' && source.span && slice(...source.span) === source.anchors?.[0];
   const quotes = exact ? [source.span] : [];
   for (const ref of new Set([source, ...context.filter(s => s.document_id === source.document_id)])) {
-    const chunk = data.chunks.find(c => c.seq === ref.chunk_index && c.start >= 0);
+    const chunk = spanOf(ref);
     if (!chunk || (ref.text && slice(chunk.start, chunk.stop) !== ref.text)) continue;
     for (const [a,b] of ref.quotes || []) quotes.push([chunk.start + a, chunk.start + b]);
     for (const needle of ref.anchors || []) {

@@ -39,7 +39,8 @@ function jobLabel(job) {
     case 'queued': return 'В очереди';
     case 'reading': return 'Читаем документ…';
     case 'pages': return 'Прочитано страниц: ' + job.done + ' из ' + job.total;
-    case 'index': return 'В индексе: ' + job.done + ' из ' + job.total + ' фрагментов';
+    case 'index': return job.done ? 'В индексе: ' + job.done + ' из ' + job.total + ' фрагментов' : 'Готовим первый фрагмент…';
+    case 'graph_blocks': return 'Связи · проверено блоков: ' + job.done + ' из ' + job.total;
     case 'entities': return job.total ? 'Извлекаем связи · документ ' + (job.done + 1) + ' из ' + job.total : 'Извлекаем связи…';
     case 'layout': return 'Собираем граф…';
     case 'evidence': return 'Сверяем цитаты · фрагмент ' + (job.done+1) + ' из ' + job.total;
@@ -49,7 +50,7 @@ function jobLabel(job) {
 }
 
 function LiveGraph({ job }) {
-  if (job?.stage !== 'entities' || !job.detail) return null;
+  if (!['entities', 'graph_blocks'].includes(job?.stage) || !job.detail) return null;
   let preview;
   try { preview = JSON.parse(job.detail); } catch { return null; }
   return <div className="graph-preview"><p>{preview.nodes.join(' · ')}</p>
@@ -327,9 +328,10 @@ function App({ initial, newChat }) {
             <span>{upload.name}</span>Передано {upload.percent}%<progress value={upload.percent} max={100} />
           </div>}
           {pendingDocs.map(job => <div key={job.id} className="feedback progress" role="status">
-            <span title={job.name}>{job.name}</span>{jobLabel(job)}
+            <span title={job.name}>{job.name}</span>
+            {job.stage === 'index' && !job.done && <i className="working-ring" aria-hidden="true"/>}{jobLabel(job)}
             {job.stage === 'error' ? <button type="button" className="quiet retry" onClick={() => retryJob(job.id)}>Повторить</button> :
-              <progress aria-label={jobLabel(job)} value={job.total ? job.done : undefined} max={job.total || 1} />}
+              <progress aria-label={jobLabel(job)} value={job.total && job.done ? job.done : undefined} max={job.total || 1} />}
           </div>)}
           {connection && <p className="feedback" role="status">{connection}</p>}
           {fileError && <p className="feedback error" role="alert">{fileError}</p>}
@@ -424,6 +426,7 @@ function App({ initial, newChat }) {
           <form method="dialog"><button className="quiet">Закрыть</button></form>
         </header>
         <p role="status" className="graph-summary">{graphRequest ? 'Открываем граф…' : graph?.summary || (graphJob && graphJob.stage !== 'ready' ? jobLabel(graphJob) : 'Загружаем граф…')}</p>
+        {graphJob?.stage === 'error' && <button type="button" className="quiet" onClick={() => retryJob(graphJob.id)}>Повторить построение</button>}
         {graphJob && !['ready','error'].includes(graphJob.stage) && <p className="graph-background">
           <i className="working-ring" aria-hidden="true"/> Граф строится в фоне. Вкладку можно закрыть.</p>}
         {graphOpen && !graphRequest && graph?.graph && <React.Suspense fallback={<p>Открываем граф…</p>}>

@@ -36,6 +36,10 @@ class Operand(Schema):
     value: str = Field(description="Exact printed numeric token, including grouping, sign or parentheses")
 
 
+class MissingOperand(ValueError):
+    """An operand needs a different or more complete source."""
+
+
 class Calculate(Schema):
     """Compute from two source-linked operands. percent computes 100 * left / right."""
     tool_name: ClassVar[str] = "calculate"
@@ -215,7 +219,8 @@ def _operand(op, sources, calculations, question):
         # the actual source line so its label and period remain inspectable.
         m, start, end = rows[0]
     else:
-        raise ValueError(f"Значение {op.value} в {op.ref} отсутствует либо неоднозначно. Выберите строку из текста/OCR.")
+        raise MissingOperand(f"Значение {op.value} в {op.ref} отсутствует либо неоднозначно. "
+                             "Откройте исходную страницу с полной строкой или найдите другой фрагмент.")
     start = max(start, m.end()-320, min(m.start()-140, end-320))
     return target, {"ref": op.ref, "value": m[0], "quote": body[start:min(end, start+320)].strip()}
 

@@ -147,4 +147,14 @@ def retrieve(sid, question, history, names, trace, k):
     selected = shortlist[:k]
     trace.finish("rerank", f"{note} · отобрано {len(selected)} из {len(shortlist)}",
                  hits=[{**_ref(candidates[key], names), "selected": key in selected} for key in shortlist])
-    return [(_ref(candidates[key], names), candidates[key]["body"]) for key in selected]
+    selected_hits = [candidates[key] for key in selected]
+    complete = passages.complete_rows(sid, selected_hits)
+    results = []
+    for hit in selected_hits:
+        ref, body = _ref(hit, names), hit["body"]
+        key = (hit["doc"], hit["seq"])
+        if key in complete:
+            ref["context_span"], body = complete[key]
+            ref["preview"] = body[:140]
+        results.append((ref, body))
+    return results

@@ -72,6 +72,13 @@ def locate(sid, doc, page, anchors, fallback, region, exact_only=False):
     for a in anchors:
         needle = tokens(a)
         ids = match(needle)
+        if not ids and exact_only:
+            # PDFium extracts one column at a time, while pdfplumber may interleave
+            # columns at a line break. Paint only lines which match uniquely on this page.
+            for line in a.splitlines():
+                part = tokens(line)
+                if len(part) >= 2 and sum(map(len, part)) >= 10:
+                    add(match(part))
         if not ids and not exact_only:
             # A merged cell can span several rows. Locate the exact adjacent
             # cells that are present on a row, without painting the intervening rows.

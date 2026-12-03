@@ -155,7 +155,8 @@ def page_marks(document_id: str, page: int, body: MarkRequest, sid: str = Depend
     if not re.fullmatch(r"[a-f0-9]{64}", document_id):
         raise HTTPException(404, "Документ не найден.")
     try:
-        return locate(sid, document_id, page, [s[:400] for s in body.anchors], body.fallback, body.region, body.exact_only)
+        limit = 900 if body.exact_only else 400
+        return locate(sid, document_id, page, [s[:limit] for s in body.anchors], body.fallback, body.region, body.exact_only)
     except (FileNotFoundError, ValueError, IndexError):
         raise HTTPException(404, "Страница не найдена.")
 

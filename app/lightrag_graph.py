@@ -194,6 +194,9 @@ async def _build_lightrag_graph_for_session_async(
         graph_storage="Neo4JStorage",
         llm_model_func=_llm_model_func,
         llm_model_name=_settings.llm_model_name,
+        embedding_func_max_async=1,
+        embedding_batch_num=2,
+        default_embedding_timeout=180,
         embedding_func=EmbeddingFunc(
             embedding_dim=embedding_dim,
             func=_embedding_func,

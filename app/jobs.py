@@ -144,10 +144,13 @@ def _run(row):
             from .graph_evidence import graph_data
             def export(nodes, edges, chunks):
                 return graph_data(sid, docs, nodes, edges, chunks, progress)
+            from .document_graph import build_document_graph, large_graph
             if os.getenv("GRAPH_BACKEND", "lightrag").lower() == "simple":
                 from .graph_store import build_graph_for_session
                 summary, graph = build_graph_for_session(sid, [f"Document ID: {key}\n{text}" for key,_,text in docs],
                                                          history=payload["history"], export=export)
+            elif large_graph(docs):
+                summary, graph = build_document_graph(sid, docs, progress)
             else:
                 from .lightrag_graph import build_lightrag_graph_for_session
                 summary, graph = build_lightrag_graph_for_session(

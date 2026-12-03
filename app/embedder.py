@@ -9,6 +9,7 @@ from .config import get_settings
 _settings = get_settings()
 _model: SentenceTransformer | None = None
 _model_lock = Lock()
+_encode_lock = Lock()
 
 
 def _get_model() -> SentenceTransformer:
@@ -29,9 +30,15 @@ def encode_texts(texts: List[str]) -> List[List[float]]:
     if not texts:
         return []
     model = _get_model()
-    # convert_to_numpy=False to keep it lightweight and JSON-serialisable after .tolist()
-    embeddings = model.encode(texts, convert_to_numpy=True)
-    return embeddings.tolist()
+    # A timed-out graph or a second upload must not start another group of
+    # inference threads on the same device. Release the device between batches.
+    result = []
+    batch_size = 8
+    for start in range(0, len(texts), batch_size):
+        with _encode_lock:
+            batch = model.encode(texts[start:start + batch_size], convert_to_numpy=True, show_progress_bar=False)
+        result.extend(batch.tolist())
+    return result
 
 
 __all__ = ["encode_texts"]

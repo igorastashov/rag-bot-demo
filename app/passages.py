@@ -92,6 +92,41 @@ def bm25(sid, doc_ids, query, limit):
         """, (expression, *doc_ids, limit))]
 
 
+def complete_rows(sid, hits):
+    """Recover cut row ends from overlapping indexed chunks on the same page."""
+    needed = {}
+    for hit in hits:
+        seq = hit["seq"]
+        needed.setdefault(hit["doc"], set()).update((seq - 1, seq, seq + 1))
+    expanded = {}
+    with index(sid) as db:
+        for doc, seqs in needed.items():
+            slots = ",".join("?" for _ in seqs)
+            rows = {r["seq"]: r for r in db.execute(
+                f"SELECT seq,page,start,stop,body FROM passages WHERE doc=? AND seq IN ({slots})", (doc, *seqs))}
+            for hit in hits:
+                if hit["doc"] != doc:
+                    continue
+                seq = hit["seq"]
+                row = rows.get(seq)
+                if not row or row["start"] < 0 or row["body"] != hit["body"]:
+                    continue
+                left = right = ""
+                prev, following = rows.get(seq - 1), rows.get(seq + 1)
+                if prev and prev["page"] == row["page"] and 0 <= prev["start"] < row["start"] <= prev["stop"]:
+                    before = prev["body"][:row["start"] - prev["start"]]
+                    left = before.rsplit("\n", 1)[-1]
+                if following and following["page"] == row["page"] and 0 <= following["start"] <= row["stop"] < following["stop"]:
+                    after = following["body"][row["stop"] - following["start"]:]
+                    right = after.split("\n", 1)[0]
+                # Free-form text can occupy one very long line. Keep the retrieval window bounded.
+                left = left if len(left) <= 320 else ""
+                right = right if len(right) <= 320 else ""
+                if left or right:
+                    expanded[doc, seq] = ([row["start"] - len(left), row["stop"] + len(right)], left + row["body"] + right)
+    return expanded
+
+
 def read_document(sid, doc):
     # API checks the content-hash format before calling this function.
     base = folder(sid) / doc

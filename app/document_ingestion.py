@@ -95,15 +95,34 @@ def ingest_document(session_id: str, data: bytes, name: str = PASTED_TEXT_NAME, 
         (folder / "preview.pdf").write_bytes(preview)
     (folder / "extracted.txt").write_text("\n\n".join(part.text for part in extracted.parts), encoding="utf-8")
     pending_manifest = folder / "document.pending"
+    interrupted = pending_manifest.is_file()
     pending_manifest.write_text(json.dumps(asdict(document), ensure_ascii=False), encoding="utf-8")
     try:
+        remaining = list(range(len(chunks)))
+        if interrupted:
+            # Upserts are durable before the progress notification. Match actual
+            # stored text and metadata, including the original page, on restart.
+            collection = get_collection(session_id)
+            remaining = []
+            for offset in range(0, len(ids), 256):
+                window = ids[offset:offset + 256]
+                saved = collection.get(ids=window, include=["documents", "metadatas"])
+                indexed = dict(zip(saved["ids"], zip(saved["documents"], saved["metadatas"])))
+                remaining.extend(i for i in range(offset, offset + len(window))
+                                 if indexed.get(ids[i]) != (chunks[i], metadata[i]))
+        done = len(chunks) - len(remaining)
         if progress:
-            progress("index", 0, len(chunks))
-        for start in range(0, len(chunks), 16):
-            end = min(start + 16, len(chunks))
-            add_documents(chunks[start:end], metadata[start:end], session_id, ids=ids[start:end])
+            progress("index", done, len(chunks))
+        start = 0
+        while start < len(remaining):
+            # Publish the first real fragment as soon as the model is ready.
+            batch = remaining[start:start + (1 if done == 0 else 8)]
+            add_documents([chunks[i] for i in batch], [metadata[i] for i in batch], session_id,
+                          ids=[ids[i] for i in batch])
+            done += len(batch)
             if progress:
-                progress("index", end, len(chunks))
+                progress("index", done, len(chunks))
+            start += len(batch)
         passages.publish(session_id, digest, rows)
         pending_manifest.replace(manifest)
     except Exception:
