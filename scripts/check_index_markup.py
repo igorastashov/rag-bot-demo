@@ -43,6 +43,14 @@ def check():
         yellow = [box for g in search["marks"] if g["layer"]=="bm25" for box in g["boxes"]]
         assert len(yellow)==1 and yellow[0][0]==.4
     assert index_marks._align(["предел","предел"],["предел","предел","предел"]) == {}
+    chart = "Уровень\nВесна\n18,2\nОсень\n24,6"
+    quote = chart[chart.index("Весна"):]
+    chart_doc = {"text":chart,"chunks":[{"page":1,"start":0,"stop":len(chart)}]}
+    labels = [("Уровень",.1,.1,.19,.12),("Весна",.15,.85,.23,.87),("18,2",.15,.54,.22,.56),
+              ("Осень",.65,.85,.73,.87),("24,6",.65,.26,.72,.28)]
+    with patch.object(index_marks.passages,"read_document",return_value=chart_doc),patch.object(page_marks,"page_words",return_value=labels):
+        marked=page_marks.locate("s","d",1,[quote],"","full",True,quote_spans=[(chart.index("Весна"),len(chart))])
+        assert [x["text"] for x in marked["marks"]]==quote.splitlines() and marked["mode"]=="quotes"
     entries = ["Начало", *(["12","1"]*15), "Конец"]
     assert index_marks._align(entries, ["Обложка", *entries]) == {i:i+1 for i in range(len(entries))}
     ambiguous = index_marks._align(entries, ["Начало","12","1", *entries[1:]])

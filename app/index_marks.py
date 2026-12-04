@@ -90,7 +90,14 @@ def quote_locations(sid, doc, page, anchors, spans, words):
                 runs.append([])
             runs[-1].extend(ids)
             prior = i
-        runs = [ids for ids in runs if len(ids) >= 2 or len(covered) == 1]
+        # A chart can place every label or plotted value in its own text box.
+        # Retain those boxes when the entire cited interval maps word-for-word
+        # to one sequence in the PDF, irrespective of physical spacing.
+        intact = bool(covered) and all(i in align and a<=logical[i][1] and logical[i][2]<=b for i in covered)
+        if intact:
+            intact = all(align[j]==align[i]+1 for i,j in zip(covered,covered[1:]))
+        if not intact and len(covered)>1:
+            runs = [ids for ids in runs if len(ids)>=2]
         if runs:
             placed = {w for ids in runs for w in ids}
             complete = all(i in align and set(range(*physical[align[i]][1:])) <= placed for i in covered)
