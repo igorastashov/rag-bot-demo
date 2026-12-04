@@ -43,6 +43,21 @@ def check():
         yellow = [box for g in search["marks"] if g["layer"]=="bm25" for box in g["boxes"]]
         assert len(yellow)==1 and yellow[0][0]==.4
     assert index_marks._align(["предел","предел"],["предел","предел","предел"]) == {}
+    entries = ["Начало", *(["12","1"]*15), "Конец"]
+    assert index_marks._align(entries, ["Обложка", *entries]) == {i:i+1 for i in range(len(entries))}
+    ambiguous = index_marks._align(entries, ["Начало","12","1", *entries[1:]])
+    assert 15 not in ambiguous
+    # Identical reading order includes all repeated coordinates, even strings longer
+    # than the alignment window. A PDF wrap with a control character ends a word.
+    text = "А\x02Б " + "1 2 " * 18
+    raw_words = ["А","Б", *("1 2 "*18).split()]
+    physical = [(w,i*.02,0,(i+1)*.02,.04) for i,w in enumerate(raw_words)]
+    doc = {"text":text,"chunks":[{"seq":0,"page":1,"start":0,"stop":len(text)}]}
+    with patch.object(index_marks.passages,"read_document",return_value=doc), patch.object(index_marks,"page_words",return_value=physical):
+        marked = index_marks.page_index("s","d",1,0,["vector"],[],[],True)
+        assert marked["total"] == marked["mapped"] == len(raw_words)
+        assert marked["marks"] == [{"chunks":(0,),"layer":"vector",
+                                   "boxes":[[round(v,5) for v in w[1:]] for w in physical]}]
     mismatched = {"text":"PNK-74 - 68 EUR","chunks":[{"seq":0,"page":1,"start":0,"stop":15}]}
     physical = [(w,i*.08,.1,(i+1)*.08,.12) for i,w in enumerate(["PNK/74","+","68","EUR"])]
     with patch.object(index_marks.passages,"read_document",return_value=mismatched), patch.object(index_marks,"page_words",return_value=physical):
@@ -60,6 +75,10 @@ def check():
             assert not marked(quote),quote
         words[3:] = [("Следующая",.10,.205,.18,.225),("строка.",.19,.205,.25,.225)]
         assert marked("PNK/74\nСледующая строка.")
+        words[:] = [("0,375",.1,.2,.2,.25),("LMP/93",.24,.2,.34,.25)]
+        assert marked("0,375") and marked("LMP/93")
+        for quote in ("0","375","LMP","93"):
+            assert not marked(quote), quote
     quote = "Первый рейс 14. Последний рейс 27."
     doc = {"text":quote, "chunks":[{"seq":0,"page":1,"start":0,"stop":len(quote)}]}
     rows = [["Первый","рейс","14.","Колонка"], ["Последний","рейс","27.","справа"]]

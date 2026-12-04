@@ -4,7 +4,7 @@ import re
 from time import monotonic
 
 import httpx
-from openai import OpenAI
+from openai import InternalServerError, OpenAI
 from pydantic_core import from_json
 
 from .config import get_settings
@@ -18,7 +18,30 @@ _client = OpenAI(
 )
 
 
+class IncompleteStructuredOutput(ValueError):
+    """The provider ran out of generated tokens while producing the requested JSON."""
+
+
 def structured(messages, schema, max_tokens=3000, *, on_code=None, timeout=None):
+    started = monotonic()
+    for limit in (max_tokens, min(7500,max_tokens*2+128)):
+        remaining = None if timeout is None else timeout - (monotonic()-started)
+        if remaining is not None and remaining <= 0:
+            break
+        try:
+            return _structured(messages,schema,limit,on_code=on_code,timeout=remaining)
+        except InternalServerError as exc:
+            body = exc.body or {}
+            error = body.get("error",body) if isinstance(body,dict) else {}
+            if not isinstance(error,dict) or error.get("code") != "structured_output_failed" or "length" not in str(error.get("message","")):
+                raise
+        except IncompleteStructuredOutput:
+            pass
+        on_code = None
+    raise IncompleteStructuredOutput("Модель не завершила ответ по схеме. Сократите формулировку.")
+
+
+def _structured(messages, schema, max_tokens, *, on_code, timeout):
     request = dict(
         model=_settings.llm_model_name, messages=messages, temperature=0, max_tokens=max_tokens,
         response_format={"type": "json_schema", "json_schema": {
@@ -28,7 +51,10 @@ def structured(messages, schema, max_tokens=3000, *, on_code=None, timeout=None)
     if on_code is None:
         response = _client.with_options(timeout=100 if timeout is None else timeout,
                                         max_retries=1 if timeout is None else 0).chat.completions.create(**request)
-        return schema.model_validate_json(response.choices[0].message.content or "")
+        choice = response.choices[0]
+        if choice.finish_reason == "length":
+            raise IncompleteStructuredOutput("Исчерпан лимит вывода.")
+        return schema.model_validate_json(choice.message.content or "")
     content, shown, last = "", "", 0
     stream = _client.with_options(timeout=httpx.Timeout(40, connect=8), max_retries=0).chat.completions.create(
         **request, stream=True)
@@ -37,6 +63,8 @@ def structured(messages, schema, max_tokens=3000, *, on_code=None, timeout=None)
             if not chunk.choices:
                 continue
             content += chunk.choices[0].delta.content or ""
+            if chunk.choices[0].finish_reason == "length":
+                raise IncompleteStructuredOutput("Исчерпан лимит вывода.")
             if chunk.choices[0].finish_reason:
                 break
             if '"code"' not in content or monotonic() - last < .12:

@@ -2,7 +2,7 @@ const searchStage = /^(?:search-\d+-)?(?:queries|vectors|semantic|lexical|fusion
 
 export const toolTitles = {
   search:'Поиск в документах', read_page:'Чтение оригинала', calculate:'Расчёт',
-  python_analysis:'Анализ в Python', finish:'Подготовка ответа',
+  python_analysis:'Анализ в Python', compare_columns:'Сравнение столбцов', finish:'Подготовка ответа',
 };
 const revisions = new Set(['replace', 'extend', 'shorten']);
 const toolByTitle = Object.fromEntries(Object.entries(toolTitles).map(([tool,title]) => [title,tool]));
@@ -90,5 +90,16 @@ export function timeline(steps, live) {
     if (step.id === 'answer' && pending.length) row.unfinished = pending;
   }
   if (live && !steps.some(s=>s.id === 'answer')) rows.push(...pending);
-  return rows;
+  const visible = [];
+  for (const row of rows) {
+    const prior = visible.at(-1);
+    if (row.tool==='finish' && row.step.action && prior?.tool==='finish' &&
+        prior.step.outcome==='error' && !prior.formerBranches?.length) {
+      row.attempts = [...(prior.attempts || []), prior.step];
+      row.key = prior.key;
+      visible.pop();
+    }
+    visible.push(row);
+  }
+  return visible;
 }

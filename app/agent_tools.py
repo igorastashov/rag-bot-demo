@@ -54,6 +54,21 @@ class Calculate(Schema):
     unit: str = Field(max_length=80, description="Unit of the result or %")
 
 
+class CompareColumns(Schema):
+    """Compare two printed headers (or two row labels in a ruled table) of an original PDF. Computes second minus first."""
+    tool_name: ClassVar[str] = "compare_columns"
+    document: str = Field(description="Document alias D1, D2 etc.")
+    page: int = Field(ge=1, description="PDF page containing the table")
+    first: str = Field(min_length=1,max_length=80,description="Exact first column header from the source")
+    second: str = Field(min_length=1,max_length=80,description="Exact second column header from the source")
+
+
+class ComparisonSelection(Schema):
+    rows: list[int] = Field(max_length=100,description="IDs of all independent rows requested, including rows with missing values. Follow the relevant section across panels. Exclude subtotals and unrelated measures. Empty if unsure.")
+    total: int | None = Field(description="Separate published total row ID for that same measure, if present")
+    additive: bool = Field(description="True when the selected independent categories can be added in the same unit, even without a published total or with a missing measurement. Do not add percentages or nested categories.")
+
+
 class DataPoint(Operand):
     label: str = Field(min_length=1, max_length=80, description="Category or reporting period for this value")
 
@@ -62,7 +77,7 @@ class PythonAnalysis(Schema):
     """Run local numerical Python over a cited series and optionally plot its result."""
     tool_name: ClassVar[str] = "python_analysis"
     points: list[DataPoint] = Field(min_length=1, max_length=32)
-    code: str = Field(min_length=1, max_length=1400, description="Python assigning result from values in point order. No imports. Use result = values for a plot of source values.")
+    code: str = Field(min_length=1, max_length=1400, description="Numeric assignments over values only; no imports, strings, loops or dicts. Index values directly. To compare adjacent pairs: result = [values[1]-values[0], values[3]-values[2]].")
     chart: Literal["none", "bar", "line"]
     title: str = Field(min_length=1, max_length=120)
     unit: str = Field(max_length=60)
@@ -70,7 +85,7 @@ class PythonAnalysis(Schema):
 
 class PlannedTask(Schema):
     task: str = Field(min_length=1, max_length=180)
-    tool: Literal["search", "read_page", "calculate", "python_analysis", "finish"]
+    tool: Literal["search", "read_page", "compare_columns", "calculate", "python_analysis", "finish"]
 
 
 class Plan(Schema):
@@ -132,7 +147,7 @@ class Fact(Schema):
 class Citation(Schema):
     doc_id: str = Field(pattern=r"^D[1-9]\d*$", description="Document alias from this tool result, e.g. D1")
     source: int = Field(ge=1)
-    quote: str = Field(min_length=1, max_length=260, description="Exact consecutive words or table cells on the page. One short quote for each decisive row or diagram label.")
+    quote: str = Field(min_length=1, max_length=260, description="Verbatim evidence. For compare_columns results, copy the exact row or give its row ID R1 etc. The server resolves this to the printed cells.")
 
 
 class SingleValue(Schema):

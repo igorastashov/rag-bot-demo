@@ -31,8 +31,10 @@ def answer_with_sources(session_id: str, question: str, k: int = 5, *, document_
     confirmed = next((s for s in trace.steps.values() if s.get("action") == "finish" and s.get("verdict") == "ok"), {})
     trace.finish("answer", "Проверка пройдена" if confirmed else answer.split("\n", 1)[0],
                  outcome="verified" if confirmed else "partial")
+    quotes = confirmed.get("checked_quotes", []) if confirmed else [
+        quote for step in trace.steps.values() for quote in step.get("partial_quotes", [])]
     result = ChatMessage("assistant", answer, sources=sources, trace=list(trace.steps.values()),
-                         citations=confirmed.get("checked_quotes", []), confidence=confirmed.get("confidence", "low"))
+                         citations=quotes, confidence=confirmed.get("confidence", "low"))
     session.messages.extend((ChatMessage("user", question), result))
     return result
 

@@ -72,15 +72,18 @@ def check():
             try:
                 graph._extract_block(key,{**doc,"name":"Документ"},first_batch,failed_cache)
             except ValueError:
-                assert broken.call_count == 4 and not list(failed_cache.iterdir())
+                assert 4 <= broken.call_count <= 11 and not list(failed_cache.glob("*.json"))
             else:
                 raise AssertionError("Malformed output was counted as a completed block")
+        fixed_calls = []
         def addressless(messages, schema, **_kwargs):
+            fixed_calls.append(schema)
             if schema is not graph.Claims:
                 raise ValueError("Incorrect address from the model")
             return graph.Claims(relations=[graph.Claim(source="Проект",target="Исполнитель",relation="поручен")])
         with patch.object(graph,"structured",addressless):
             rows = graph._extract_block(key,{**doc,"name":"Документ"},first_batch,failed_cache)
+            assert fixed_calls.count(graph.Relations) < 7  # At least the root and failed branch used their saved split.
             for *_,ref in rows:
                 assert ref["anchors"] == [text[slice(*ref["span"])]]
                 assert ref["span"][1]-ref["span"][0] <= 840

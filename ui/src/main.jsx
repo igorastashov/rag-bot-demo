@@ -50,7 +50,37 @@ function jobLabel(job) {
   }
 }
 
-function LiveGraph({ job }) {
+function LiveGraph({ job, path, onSource }) {
+  const [facts, setFacts] = useState([]);
+  useEffect(() => {
+    if (job?.stage !== 'graph_blocks' || !job.done) return;
+    const controller = new AbortController();
+    let timer;
+    async function refreshFacts() {
+      try {
+        const preview = await request(path + '/jobs/' + job.id + '/graph-preview', {signal:controller.signal});
+        if (!controller.signal.aborted) setFacts(preview.facts);
+      } catch {
+        if (!controller.signal.aborted) timer = setTimeout(refreshFacts, 4000);
+      }
+    }
+    void refreshFacts();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [path, job?.id, job?.stage, job?.done]);
+
+  if (job?.stage === 'graph_blocks') {
+    if (!facts.length) return null;
+    return <section className="graph-preview" aria-label="Последние подтверждённые связи">
+      <p className="graph-summary">Последние подтверждённые связи</p>
+      <ul className="live-facts">{facts.map(({text,source})=>
+        <li key={JSON.stringify([text,source.document_id,source.span])}>
+          <span>{text}</span>
+          <button type="button" className="source-link" onClick={()=>onSource(source)}>
+            {source.name}{source.page ? ' · стр. ' + source.page : ''}
+          </button>
+        </li>)}</ul>
+    </section>;
+  }
   if (!['entities', 'graph_blocks'].includes(job?.stage) || !job.detail) return null;
   let preview;
   try { preview = JSON.parse(job.detail); } catch { return null; }
@@ -135,7 +165,7 @@ function App({ initial, newChat }) {
   const [docId, setDocId] = useState('');
   const [steps, setSteps] = useState([]);
   const [reader, setReader] = useState(null);
-  function read(source, context = [], answerText = '') {
+  function read(source, context = [], answerText = '', citations = []) {
     // A search card opens the exact candidate, even when a different excerpt
     // from that page later entered the answer's context.
     let transmitted;
@@ -144,8 +174,19 @@ function App({ initial, newChat }) {
       transmitted = sameDoc.find(s => s === source || (source.number != null && s.number === source.number))
         || sameDoc.find(s => source.chunk_index != null && s.chunk_index === source.chunk_index);
     }
-    const chosen = source.view === 'search' || !context.length ? source : {...(transmitted || source), view:'answer'};
-    setReader({source:chosen, context, answerText});
+    if (source.view === 'search' || !context.length) {
+      setReader({source, context, answerText});
+      return;
+    }
+    // Older turns may have intermediate calculation anchors on a source.
+    // If the verified citations were saved, reconstruct its final anchors from those.
+    const confirmed = citations.length ? context.map((ref,i)=>{
+      const quotes = citations.filter(q=>q.source===(ref.number ?? i+1) && q.doc_id===ref.document_id && q.page==ref.page);
+      return {...ref, anchors:quotes.map(q=>q.quote),
+        quotes:quotes.filter(q=>q.field==='text').map(q=>[q.start,q.stop])};
+    }) : context;
+    const chosen = confirmed[context.indexOf(transmitted)] || source;
+    setReader({source:{...chosen,view:'answer'}, context:confirmed, answerText});
   }
   const [pendingQuestion, setPendingQuestion] = useState('');
   const [resetting, setResetting] = useState(false);
@@ -391,19 +432,19 @@ function App({ initial, newChat }) {
                     aria-label={message.role === 'user' ? 'Ваш вопрос' : message.pending ? 'Агент работает' : 'Ответ'}>
                     {message.role === 'user' ? <p>{message.content}</p> : (
                       <>
-                        <TraceView steps={message.trace} live={Boolean(message.pending)} onSource={s => read(s, message.sources, message.content)} />
+                        <TraceView steps={message.trace} live={Boolean(message.pending)} onSource={s => read(s, message.sources, message.content, message.citations)} />
                         {!message.pending && <>
                         <Markdown skipHtml components={{
                           a: ({ href, children }) => {
                             const match = /^#source-(\d+)$/.exec(href || '');
                             const source = match && message.sources?.[Number(match[1]) - 1];
-                            return source ? <button className="source-link inline" onClick={() => read(source, message.sources, message.content)}>[{children}]</button> :
+                            return source ? <button className="source-link inline" onClick={() => read(source, message.sources, message.content, message.citations)}>[{children}]</button> :
                               <a href={href} target="_blank" rel="noreferrer">{children}</a>;
                           },
                           img: () => null,
                         }}>{message.content}</Markdown>
-                        <AnalysisFigures steps={message.trace} sources={message.sources} onSource={s => read(s, message.sources, message.content)} />
-                        <Sources sources={message.sources} answer={message.content} onSource={s => read(s, message.sources, message.content)} />
+                        <AnalysisFigures steps={message.trace} sources={message.sources} onSource={s => read(s, message.sources, message.content, message.citations)} />
+                        <Sources sources={message.sources} answer={message.content} onSource={s => read(s, message.sources, message.content, message.citations)} />
                         </>}
                       </>
                     )}
@@ -445,7 +486,7 @@ function App({ initial, newChat }) {
           <i className="working-ring" aria-hidden="true"/> Граф строится в фоне. Вкладку можно закрыть.</p>}
         {graphOpen && !graphRequest && graph?.graph && <React.Suspense fallback={<p>Открываем граф…</p>}>
           <KnowledgeGraph graph={graph.graph} onSource={s=>read(s)}/></React.Suspense>}
-        {!graph?.graph && <LiveGraph job={graphJob} />}
+        {graphOpen && !graph?.graph && <LiveGraph key={graphId} job={graphJob} path={path} onSource={read} />}
       </dialog>
     </div>
   );

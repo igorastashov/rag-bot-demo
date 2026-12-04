@@ -6,6 +6,7 @@ import logging
 
 from neo4j import GraphDatabase, Session
 from .graph_view import render as render_graph
+from .graph_workers import inference
 
 from .config import get_settings
 from .llm_client import chat as llm_chat
@@ -284,10 +285,10 @@ def build_graph_for_session(
     # Ask LLM to extract a graph in JSON form.
     # The client of this function is responsible for handling JSON errors
     # gracefully in production code.
-    extraction = llm_chat(
+    extraction = inference.submit(llm_chat,
         messages=[{"role": "user", "content": prompt}],
         max_tokens=1024,
-    )
+    ).result()
 
     # We expect extraction to contain JSON; пытаемся аккуратно достать его.
     import json

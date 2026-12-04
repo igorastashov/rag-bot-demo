@@ -3,9 +3,9 @@ import { timeline } from './flowTimeline';
 
 const seconds = ms => ms == null ? '' : (ms < 100 ? '< 0,1' : (ms/1000).toLocaleString('ru', {maximumFractionDigits:1})) + ' с';
 const caption = text => typeof text === 'string' ? text.replaceAll('—', '-') : text;
-const tools = {search:'Поиск',read_page:'Оригинал',calculate:'Калькулятор',python_analysis:'Python',finish:'Подготовка ответа'};
+const tools = {search:'Поиск',read_page:'Оригинал',compare_columns:'Сравнение столбцов',calculate:'Калькулятор',python_analysis:'Python',finish:'Подготовка ответа'};
 const toolUses = {search:'найти сведения в документах',read_page:'рассмотреть страницу или её часть',
-  calculate:'выполнить арифметический расчёт',python_analysis:'выполнить код для анализа данных в песочнице',
+  compare_columns:'сопоставить строки двух столбцов PDF',calculate:'выполнить арифметический расчёт',python_analysis:'выполнить код для анализа данных в песочнице',
   finish:'составить ответ и сверить его с источниками'};
 const pythonPhases = {writing:'Модель пишет код',inputs:'Проверяем числа по источникам',running:'Код передан в песочницу',
   done:'Выполнено в песочнице',error:'Попытка не удалась'};
@@ -33,7 +33,8 @@ function SearchFlow({steps, renderDetails}) {
     vectors?.detail?.replace(/^BGE-M3 · векторов/, 'Векторов');
   // Saved traces include the old model name and reranker input limit.
   const detail = current===vectors ? (vectors.status==='active' ? 'Готовим векторы поисковых формулировок' : vectorInfo) :
-    current.detail?.replace('Модель сравнила вопрос с кандидатами (до 1 000 символов каждого)',
+    current.detail?.replace(/^BGE-reranker-v2-m3\s*·\s*[^·]+\s*·\s*отобрано/i, 'Отобрано')
+      .replace('Модель сравнила вопрос с кандидатами (до 1 000 символов каждого)',
       'Модель упорядочила фрагменты по соответствию вопросу');
   return <>
     <div className="search-flow" role="group" aria-label="Этапы гибридного поиска">
@@ -104,6 +105,8 @@ function RowDetails({ row, steps, renderDetails }) {
         {s.checked_quotes.map((c,i)=><p key={i}>[{c.source}] «{c.quote}»</p>)}
       </details> : finish && s.checked_sources?.length>0 && <small>Источники проверки {s.checked_sources.map(n=>'['+n+']').join(' ')}</small>}
       {finish && s.confidence && <small>Уверенность модели - {({high:'высокая',medium:'средняя',low:'низкая'})[s.confidence]}</small>}
+      {row.attempts && <details className="flow-detail"><summary>Предыдущие попытки · {row.attempts.length}</summary>
+        <ol>{row.attempts.map(a=><li key={a.id}>{caption(a.detail)}</li>)}</ol></details>}
       {s.outcome === 'error' && s.reason !== 'model_unavailable' && <small className="correction">Требуется исправление</small>}
       {row.review?.finding && <p className="flow-review"><strong>{row.review.verdict === 'feedback' ? 'Что исправить' : 'Оценка шага'}</strong> {caption(row.review.finding)}</p>}
       {row.review?.status==='active' && !row.review.python_phase && <p>Агент сверяет результат с целью и выбирает следующий шаг.</p>}
@@ -128,7 +131,7 @@ function RowDetails({ row, steps, renderDetails }) {
         <p>{tools.finish} - {toolUses.finish}.</p></details>}
       {row.children.length > 0 && <details className="flow-detail"><summary>Инструмент поиска</summary>
         <SearchFlow steps={row.children} renderDetails={renderDetails} /></details>}
-      {data && (row.tool === 'search' || row.tool === 'read_page') ? <details className="flow-detail">
+      {data && ['search','read_page','compare_columns'].includes(row.tool) ? <details className="flow-detail">
         <summary>{row.tool==='search'?'Результат поиска':'Прочитанная страница'}</summary>{renderDetails(s)}</details> : null}
       {row.unfinished?.length > 0 && <details className="flow-detail"><summary>Невыполненные пункты</summary><TaskList items={row.unfinished.map(r=>r.task)}/></details>}
       </>}

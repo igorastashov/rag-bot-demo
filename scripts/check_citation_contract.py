@@ -15,7 +15,14 @@ def check():
     quotes = verify([cite(1,"D1","шлюз K-9 открыли во вторник"),cite(2,"D2","Код K/9")], [1,2], sources, aliases)
     assert text[quotes[0]["start"]:quotes[0]["stop"]] == quotes[0]["quote"] == "Шлюз K-9\nоткрыли во вторник"
     assert quotes[1]["field"] == "layout"
+    # Only an inline reference can contribute evidence. A spare citation, real or
+    # invented, cannot block a grounded answer or supply a missing linked quote.
+    extras = [cite(2,"D2","Код K/9"), cite(19,"D1","непроверенный источник")]
+    assert verify([cite(1,"D1","Шлюз K-9"), *extras], [1], sources, aliases) == [
+        {"source":1, "doc_id":"archive", "page":None, "quote":"Шлюз K-9",
+         "field":"text", "start":text.index("Шлюз"), "stop":text.index("Шлюз")+len("Шлюз K-9")}]
     for entries, ids in [([], [1]), ([cite(1,"D2","Шлюз K-9")],[1]), ([cite(1,"D1","68,75")],[1]),
+                         (extras, [1]), ([cite(1,"D1","выдумано"), *extras], [1]), (extras, [0]), (extras, [19]),
                          ([cite(1,"D1","−68")],[1]), ([cite(1,"D1","756 деталей")],[1]),
                          ([cite(1,"D1","Партия 12")],[1]), ([cite(2,"D2","Код K-9")],[2]),
                          ([cite(2,"D2","Событие пришлось на среду.")],[2]), ([cite(1,"D1","  ")],[1])]:

@@ -114,7 +114,9 @@ function TextWithMarks({ data, source, context, activeRef, uniqueDocument }) {
   const page = samePage[0];
   const exact = source.kind === 'graph' && source.span && slice(...source.span) === source.anchors?.[0];
   const quotes = exact ? [source.span] : [];
-  for (const ref of new Set([source, ...context.filter(s => s.document_id === source.document_id)])) {
+  const refs = source.view==='answer' || source.kind==='graph' ? [source] :
+    new Set([source, ...context.filter(s => s.document_id === source.document_id)]);
+  for (const ref of refs) {
     let chunk = spanOf(ref);
     const storedText = chunk && (!ref.text || slice(chunk.start,chunk.stop)===ref.text);
     if (!storedText) {
@@ -143,7 +145,7 @@ function TextWithMarks({ data, source, context, activeRef, uniqueDocument }) {
     quotes.find(([a])=>samePage.some(c=>c.start<=a && a<c.stop));
   const spans = source.kind !== 'graph' && source.view !== 'answer' && active && !selectedQuote ? [active] : [];
   const target = (exact ? source.span[0] : undefined) ?? selectedQuote?.[0] ?? active?.start ?? page?.start ?? quotes[0]?.[0] ?? 0;
-  const pageEnd = legacy && source.view !== 'answer' && page && source.page != null ? Math.max(...samePage.map(c => c.stop)) : target;
+  const pageEnd = legacy && source.kind !== 'graph' && source.view !== 'answer' && page && source.page != null ? Math.max(...samePage.map(c => c.stop)) : target;
   const bounds = [...new Set([0, chars.length, target, pageEnd, ...quotes.flat(), ...spans.flatMap(c => [c.start, c.stop])])].sort((a,b) => a-b);
   const located = quotes.length ? 'Жёлтым выделены совпавшие цитаты и значения.' :
     source.view==='answer' || source.kind==='graph' ? 'Точную цитату в извлечённом тексте сопоставить не удалось.' :
@@ -227,11 +229,19 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText,
     const current = page === initialPage ? [source] : [];
     const cited = context.filter(s => s.document_id === id && s.page === page && (s.anchors?.length ||
       answerText.includes('#source-' + s.number + ')')));
-    const allRefs = [...new Set([...current, ...cited])];
+    const exactOnly = source.kind==='graph' || source.view==='answer';
+    const allRefs = exactOnly ? (page===initialPage ? current : cited) : [...new Set([...current, ...cited])];
     const tableRows = allRefs.filter(s=>s.table_row && s.anchors?.length)
       .map(s=>({chunk_index:s.chunk_index, anchors:s.anchors}));
     const refs = allRefs.filter(s=>!s.table_row);
-    const anchors = new Set(refs.flatMap(s => s.anchors || []));
+    const printed = source.view==='answer' ? refs.flatMap(s=>(s.evidence_marks || []).flatMap(m=>{
+      if (!m.text || !Array.isArray(m.boxes)) return [];
+      const boxes = m.boxes.filter(box=>Array.isArray(box) && box.length===4 && box.every(Number.isFinite) &&
+        0<=box[0] && box[0]<box[2] && box[2]<=1 && 0<=box[1] && box[1]<box[3] && box[3]<=1);
+      return boxes.length ? [{text:m.text, boxes}] : [];
+    })) : [];
+    // The "|" delimiters join independently grounded cells, not literal words on the page.
+    const anchors = new Set(refs.flatMap(s => (s.anchors || []).filter(a=>!(s.kind==='page' && s.table && a.includes(' | ')))));
     const quoteSpans = [];
     for (const ref of refs) {
       const body = Array.from(ref.text || '');
@@ -242,17 +252,25 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText,
       }
     }
     // Historical turns may have a page or a chunk but no saved evidence quotes.
-    const candidate = current[0]?.chunk_index != null && !anchors.size && !cited.length;
+    const candidate = !exactOnly && current[0]?.chunk_index != null && !anchors.size && !cited.length;
     const fallback = candidate ? (source.text || source.preview || '') : refs.length ?
       (answerText || current[0]?.preview || current[0]?.text || '') : '';
-    const exactOnly = source.kind==='graph' || source.view==='answer';
+    if (printed.length && !anchors.size && !tableRows.length) {
+      setResult({marks:printed, mode:'table_cells'});
+      return () => ctrl.abort();
+    }
     fetch(location + '/marks', { method: 'POST', signal: ctrl.signal, headers: {'Content-Type':'application/json'},
       body: JSON.stringify({anchors: [...anchors].slice(0,60), table_rows:tableRows, quote_spans:quoteSpans.slice(0,60), exact_only:exactOnly, graph_span:source.kind==='graph' && page===initialPage ? source.span : null,
         fallback: exactOnly ? '' : fallback.slice(0,14000),
         region: refs.length === 1 ? refs[0].region || 'full' : 'full'}) })
       .then(async r => { if (!r.ok) throw Error(); return r.json(); })
-      .then(r => setResult(candidate && !tableRows.length ? {...r, mode:'fragment'} : r))
-      .catch(() => { if (!ctrl.signal.aborted) setError('Не удалось определить положение текста.'); });
+      .then(r => setResult(printed.length ? {...r,marks:[...printed,...r.marks],mode:'verified_places'} :
+        candidate && !tableRows.length ? {...r, mode:'fragment'} : r))
+      .catch(() => {
+        if (ctrl.signal.aborted) return;
+        if (printed.length) setResult({marks:printed,mode:'table_cells'});
+        setError(printed.length ? 'Показаны ячейки таблицы. Остальные цитаты сопоставить не удалось.' : 'Не удалось определить положение текста.');
+      });
     return () => ctrl.abort();
   }, [location, page, initialPage, source, id, context, answerText, browsing, layers, search]);
   useEffect(() => {
@@ -294,9 +312,12 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText,
         source.kind === 'graph' ? 'Жёлтым отмечен текст источника связи.' : result.mode === 'fragment' ? 'Жёлтым выделены строки открытого фрагмента поиска.' :
         result.mode === 'table_cells' ? 'Выделены строка, заголовок и значение из таблицы.' :
         result.mode === 'cells' ? 'Жёлтым выделены совпавшие ячейки строки.' :
-        result.mode === 'quotes' ? 'Жёлтым выделены найденные в оригинале цитаты и значения из ответа.' :
+        ['quotes','verified_places'].includes(result.mode) ? 'Жёлтым выделены найденные в оригинале цитаты и значения из ответа.' :
         'Жёлтым выделены точные совпадения текста с ответом.' :
         'Точную строку на этой странице сопоставить не удалось. Открыт оригинал.')}</p>}
+    {!layers && source.view==='answer' && page===initialPage && source.anchors?.length>0 && result && !groups.length &&
+      <details className="reader-location"><summary>Цитаты из источника</summary>
+        {source.anchors.map((quote,i)=><p key={i}>{quote}</p>)}</details>}
     <div className="page-reader" ref={pageFrame}>
       <div className="page-sheet" ref={sheet} style={{width: (zoom * 100) + '%'}}>
         <img key={location} alt={'Оригинал · ' + doc.name + ' · стр. ' + page} src={location + '/image'}
@@ -312,7 +333,7 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText,
           <table><tbody>{source.table.split('\n').filter(Boolean).map((row,i)=><tr key={i}>
             {row.split(' | ').map((cell,j)=><td key={j}>{cell}</td>)}</tr>)}</tbody></table>
         </div></details>}
-        <details><summary>{source.reading_method}</summary><pre>{source.layout}</pre></details></details>}
+        {source.layout && <details><summary>{source.reading_method}</summary><pre>{source.layout}</pre></details>}</details>}
     </div>
   </>;
 }

@@ -1,5 +1,6 @@
 """Replay a verifier correction using the production agent loop and strict schemas."""
 import json
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -79,7 +80,7 @@ def check_plan_scope(compact=False):
         if not payload["результаты инструментов"]:
             assert body not in str(messages)
             assert payload["документы"] == {"D1":{"файл":doc.name,"страниц":7}}
-            assert payload["инструменты для планирования"] == ["search","read_page","calculate","finish"]
+            assert payload["инструменты для планирования"] == ["search","read_page","compare_columns","calculate","finish"]
             args = dict(tool_name_discriminator="search",query="вместимость павильон")
         else:
             args = dict(tool_name_discriminator="finish",answer="42 места [1].",facts=[],confidence="high",citations=[dict(source=1,doc_id="D1",quote="Места в зале: 42")])
@@ -192,6 +193,54 @@ def check_disconnected_planner():
         assert len(sources) == len(matches) and ("фрагменты" in answer) == bool(sources)
         if sources:
             assert sources[0]["text"] == hit[1] and sources[0]["view"] == "search"
+
+
+def check_comparison_evidence():
+    from app.agent_tools import CompareColumns, ComparisonSelection
+    from app.comparison_answer import ComparisonAnswers
+    from app.citations import verify
+
+    sources = []
+    def record(ref):
+        source = {**ref,"number":len(sources)+1}
+        sources.append(source)
+        return source
+    t = ComparisonAnswers()
+    rows = {i:{"quote":f"{label} | {a} | {b}", "delta":str(b-a),
+               "values":[str(a),str(b)], "marks":[{"text":label,"boxes":[[0,i/10,.6,i/10+.01]]}]}
+            for i,(label,a,b) in enumerate([("A",1,3),("B",2,4),("Printed total",4,7)],1)}
+    parent = record({"kind":"page","document_id":"record","page":4,"focus":"comparison","preview":"from → to",
+                     "table":"\n".join(row["quote"] for row in rows.values())})
+    t.rows[1] = rows
+    action = CompareColumns(document="D1",page=4,first="from",second="to")
+    t.make_section(ComparisonSelection(rows=[1,2],total=3,additive=True),rows,parent,action,"tool-2",record)
+    draft = Finish(answer="{{S1}}",facts=[],citations=[],confidence="high")
+    final,_ = t.expand(draft)
+    linked = {int(n) for n in re.findall(r"\[(\d+)\]",final.answer)}
+    assert linked == {1,2,3,4} and "{{S" not in final.answer
+    refs, selected = t.resolve(final.citations,linked)
+    assert len(verify(refs,linked,sources,{"record":"D1"}))==6
+    t.attach_marks(sources,selected)
+    assert [s["text"] for s in sources[0]["evidence_marks"]]==["A","B","Printed total"]
+    assert [s["text"] for s in sources[1]["evidence_marks"]]==["A"]
+    trace=Trace(lambda _: None)
+    trace.start("tool-2","comparison")
+    assert t.partial(sources,{"record":"D1"},trace)==final.answer
+    assert len(trace.steps["tool-2"]["partial_quotes"])==6
+
+
+def check_truncated_json():
+    from httpx import Request, Response
+    from openai import InternalServerError
+    from app import llm_client
+
+    limited = InternalServerError("incomplete", response=Response(502,request=Request("POST","http://test/v1")),
+                                  body={"error":{"code":"structured_output_failed","message":"finish_reason=length"}})
+    verdict = Verdict(decision="ok",finding="Соответствует источнику.")
+    for failure in (limited,llm_client.IncompleteStructuredOutput("length")):
+        with patch.object(llm_client,"_structured",side_effect=[failure,verdict]) as call:
+            assert llm_client.structured([],Verdict,max_tokens=200,timeout=20) == verdict
+            assert [c.args[2] for c in call.call_args_list] == [200,528]
 
 
 def check_missing_operands():
@@ -308,6 +357,8 @@ if __name__ == "__main__":
     check_row_boundaries()
     check_selection_fallback()
     check_disconnected_planner()
+    check_comparison_evidence()
+    check_truncated_json()
     check_missing_operands()
     check_wrapped_quote()
     check_uncited_limit()

@@ -1,8 +1,10 @@
 """Extract a browsable graph from large documents, with directly addressable evidence."""
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, wait
 from dataclasses import dataclass
 from hashlib import sha256
-from itertools import groupby
+from itertools import groupby, islice
+from threading import Lock
+from weakref import WeakValueDictionary
 import json
 import logging
 import re
@@ -14,11 +16,14 @@ from . import passages
 from .config import get_settings
 from .document_text import DocumentError
 from .graph_evidence import _reference
+from .graph_workers import GRAPH_LLM_WORKERS, inference
 from .llm_client import structured
 
 
 log = logging.getLogger(__name__)
 BLOCK_CHARS = 16000
+_workspace_locks = WeakValueDictionary()
+_workspace_locks_guard = Lock()
 
 
 class Claim(BaseModel):
@@ -59,6 +64,18 @@ class Piece:
 
 def large_graph(documents):
     return sum(len(text) for _, _, text in documents) > 2 * BLOCK_CHARS
+
+
+def large_graph_on_disk(sid, document_ids):
+    """Choose the worker queue using the same character threshold, without loading entire reports."""
+    remaining = 2 * BLOCK_CHARS
+    directory = passages.folder(sid)
+    for key in document_ids:
+        with (directory / key / "extracted.txt").open(encoding="utf-8") as source:
+            remaining -= len(source.read(remaining + 1))
+        if remaining < 0:
+            return True
+    return False
 
 
 def _pieces(doc):
@@ -142,6 +159,23 @@ def _fixed_sources(key, doc, pieces):
     return rows
 
 
+def _recover_block(key, doc, pieces, cache, depth):
+    if depth >= 2 or len(pieces) < 2:
+        return _fixed_sources(key, doc, pieces)
+    split = len(pieces) // 2
+    right_args = key, doc, pieces[split:], cache, depth + 1
+    right = inference.submit(_extract_block, *right_args)
+    try:
+        left = _extract_block(key, doc, pieces[:split], cache, depth + 1)
+    except Exception:
+        if not right.cancel():
+            wait([right])
+        raise
+    # A worker must never wait for a sibling still in its own saturated pool.
+    # Claim the queued work locally if nobody picked it up while processing the left half.
+    return left + (_extract_block(*right_args) if right.cancel() else right.result())
+
+
 def _extract_block(key, doc, pieces, cache, depth=0):
     text = doc["text"]
     lines = [f"{i} (стр. {p.page or '—'}) {text[p.start:p.stop].strip()}" for i,p in enumerate(pieces,1)]
@@ -152,24 +186,54 @@ def _extract_block(key, doc, pieces, cache, depth=0):
     path = cache / (digest + ".json")
     if path.is_file():
         return json.loads(path.read_bytes())
-    try:
-        extracted = _ground_relations(key, doc, pieces, content)
-    except (ValueError, APIStatusError) as error:
-        if isinstance(error, APIStatusError) and error.code != "structured_output_failed":
-            raise
-        if depth >= 2 or len(pieces) < 2:
-            extracted = _fixed_sources(key, doc, pieces)
-        else:
-            split = len(pieces) // 2
-            extracted = _extract_block(key, doc, pieces[:split], cache, depth+1)
-            extracted += _extract_block(key, doc, pieces[split:], cache, depth+1)
+    split_marker = path.with_suffix(".split")
+    if split_marker.is_file():
+        extracted = _recover_block(key, doc, pieces, cache, depth)
+    else:
+        try:
+            extracted = _ground_relations(key, doc, pieces, content)
+        except (ValueError, APIStatusError) as error:
+            if isinstance(error, APIStatusError) and error.code != "structured_output_failed":
+                raise
+            # A resumed job can go straight to the smaller windows after bad source addresses.
+            split_marker.touch()
+            extracted = _recover_block(key, doc, pieces, cache, depth)
     pending = path.with_suffix(".pending")
     pending.write_text(json.dumps(extracted, ensure_ascii=False), encoding="utf-8")
     pending.replace(path)
+    split_marker.unlink(missing_ok=True)
     return extracted
 
 
+def _completed_blocks(tasks):
+    remaining = enumerate(tasks)
+    pending = {}
+    try:
+        while True:
+            # Keep only one wave per graph in the shared queue, so another workspace
+            # can start without waiting behind every block of a thousand-page report.
+            for index, args in islice(remaining, GRAPH_LLM_WORKERS - len(pending)):
+                pending[inference.submit(_extract_block, *args)] = index
+            if not pending:
+                return
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                yield pending.pop(future), future
+    finally:
+        for future in pending:
+            future.cancel()
+        wait(pending)
+
+
 def build_document_graph(sid, documents, progress):
+    # Different versions of a graph may share a document cache in the same workspace.
+    with _workspace_locks_guard:
+        workspace_lock = _workspace_locks.setdefault(sid, Lock())
+    with workspace_lock:
+        return _build(sid, documents, progress)
+
+
+def _build(sid, documents, progress):
     tasks = []
     for key, name, _ in documents:
         doc = {**passages.read_document(sid,key), "name":name}
@@ -183,21 +247,20 @@ def build_document_graph(sid, documents, progress):
     rows = {}
     failures = 0
     preview = {}
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="graph-block") as workers:
-        futures = {workers.submit(_extract_block, *args): i for i,args in enumerate(tasks)}
-        for future in as_completed(futures):
-            try:
-                block = future.result()
-            except Exception:
-                failures += 1
-                log.warning("Graph block %s of %s failed", futures[future]+1, total, exc_info=True)
-            else:
-                rows[futures[future]] = block
-                for src, dst, _, _ in block:
-                    preview[src,dst] = None
-            recent = list(preview)[-12:]
-            detail = {"nodes":list(dict.fromkeys(n for pair in recent for n in pair)), "edges":recent}
-            progress("graph_blocks", len(rows), total, json.dumps(detail, ensure_ascii=False))
+    for index, future in _completed_blocks(tasks):
+        try:
+            block = future.result()
+        except Exception:
+            failures += 1
+            log.warning("Graph block %s of %s failed", index+1, total, exc_info=True)
+        else:
+            rows[index] = block
+            for src, dst, label, ref in block:
+                address = (src, dst, label, ref["document_id"], tuple(ref["span"]))
+                preview[address] = {"text": f"{src} - {label} - {dst}", "source": ref}
+                if len(preview) > 12:
+                    del preview[next(iter(preview))]
+        progress("graph_blocks", len(rows), total, json.dumps({"facts": list(preview.values())}, ensure_ascii=False))
     if failures:
         raise DocumentError(f"Проверено блоков: {len(rows)} из {total}. Откройте граф повторно, "
                             "чтобы продолжить с сохранённого места.")

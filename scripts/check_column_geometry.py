@@ -1,0 +1,66 @@
+"""Compare two physically printed columns and their transposed equivalents."""
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from app import column_comparison as cc
+
+
+def check():
+    fixture = Path(__file__).with_name("fixtures") / "column-comparison.pdf"
+    with patch.object(cc,"original",return_value=(fixture,True)):
+        def compare(page,a,b):
+            return cc.compare("test","survey",page,a,b)[2]
+        def refused(page,a,b):
+            try:
+                compare(page,a,b)
+            except ValueError:
+                return
+            raise AssertionError((page,a,b))
+        # Four renditions of one printed spread: three rotations of an asymmetric CropBox.
+        original_marks = None
+        for page in (1,2,3,4):
+            rows = compare(page,"2030","2032")
+            assert [(r["quote"],r["delta"]) for r in rows.values()] == [
+                ("ALPHA | 12 | 17","5"),("BETA | 0 | 0","0"),
+                ("GAP |  | 4",None),("TOTAL | 12 | 21","9")]
+            assert "values" not in rows[3]
+            assert [m["text"] for m in rows[1]["marks"]] == ["2030","2032","ALPHA","12","17"]
+            marks = [coord for r in rows.values() for m in r["marks"] for box in m["boxes"] for coord in box]
+            assert all(0<=v<=1 for v in marks)
+            if original_marks is None:
+                original_marks = marks
+                assert abs(marks[0]-112/565) < .001  # Known printed position, independent of extraction.
+            assert len(marks)==len(original_marks) and max(abs(a-b) for a,b in zip(marks,original_marks)) < .0001
+            selection = SimpleNamespace(rows=[1,2,3],total=4,additive=True)
+            partial = cc.selection_results(selection,rows)
+            assert partial["суммы выбранных строк по столбцам"] == [None,"21"]
+            assert partial["опубликованный итог минус сумма выбранных строк"] == [None,"0"]
+            selection.additive = False
+            assert "суммы выбранных строк по столбцам" not in cc.selection_results(selection,rows)
+            assert [r["delta"] for r in compare(page,"2028","2033").values()] == ["-37","-36"]
+            refused(page,"2030","2033")  # Opposite panels, different row headings.
+        transposed = compare(5,"Morning","Night")
+        assert [(r["quote"],r["delta"]) for r in transposed.values()] == [
+            ("Sample A | 0 | 5","5"), ("Sample B | 14 | NO SAMPLE",None)]
+        assert [m["text"] for m in transposed[2]["marks"]] == ["Morning","Night","Sample B","14","NO SAMPLE"]
+        select = SimpleNamespace(rows=[1,2],total=None,additive=True)
+        summary = cc.selection_results(select,transposed)
+        assert summary["суммы выбранных строк по столбцам"] == ["14",None]
+        assert summary["изменение суммы выбранных строк"] is None
+        links = {"R1":2,"R2":3,"reconciliation":1}
+        rendered = cc.answer_table(summary,transposed,links,"Morning","Night")
+        assert "| Сумма выбранных строк | 14 | неполные данные | вычислить нельзя [1] |" in rendered
+        complete = compare(1,"2028","2033")
+        summary = cc.selection_results(select,complete)
+        assert summary["суммы выбранных строк по столбцам"] == ["81","8"]
+        assert summary["изменение суммы выбранных строк"] == "-73"
+        assert "| Сумма выбранных строк | 81 | 8 | -73 [1] |" in cc.answer_table(summary,complete,links,"2028","2033")
+        assert compare(5,"Evening","Morning")[2]["delta"] is None
+        refused(6,"Morning","Night")  # Two grids with identical identifying labels.
+        refused(7,"Morning","Night")  # Repeated row label inside a grid.
+    print("Tight columns, independent panels, four viewports, transposed rows, missing data and sums verified.")
+
+
+if __name__ == "__main__":
+    check()

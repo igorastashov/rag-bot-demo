@@ -313,6 +313,9 @@ textarea::placeholder { color: #786f65; opacity: 1; }
 .paper-bar { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; font-size: .86rem; }
 .reader .dialog-header h2 { flex: 1; min-width: 0; }
 .graph-preview { overflow: auto; }
+.live-facts { list-style: none; padding: 0; margin: .4rem 0; }
+.live-facts li { display: grid; justify-items: start; gap: .15rem; padding: .5rem 0; border-top: 1px solid var(--line); }
+.live-facts .source-link { font-size: .85em; }
 .answer-graph { padding: 0; list-style: none; }
 .answer-relations { margin: .7rem 0; font-size: .88rem; }
 .answer-graph li { display: flex; gap: .45rem; flex-wrap: wrap; align-items: baseline; padding: .35rem 0; }

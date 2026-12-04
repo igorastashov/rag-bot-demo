@@ -13,6 +13,7 @@ from .config import get_settings
 from .session_manager import get_session
 from .pdf_ingestion import _extract_text_from_pdf_bytes  # type: ignore
 from .graph_store import _build_pyvis_html, _session_history_to_text  # type: ignore
+from .graph_workers import inference
 from .embedder import encode_texts
 from .llm_client import chat as app_llm_chat
 
@@ -141,9 +142,9 @@ async def _llm_model_func(
     messages.append({"role": "user", "content": prompt})
 
     disable_thinking = os.getenv("GRAPH_DISABLE_THINKING", "").lower() in {"1", "true"}
-    return await asyncio.to_thread(
+    return await asyncio.wrap_future(inference.submit(
         app_llm_chat, messages, enable_thinking=False if disable_thinking else None,
-    )
+    ))
 
 
 async def _build_lightrag_graph_for_session_async(

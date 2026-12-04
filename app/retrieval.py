@@ -180,18 +180,17 @@ def retrieve(sid, question, history, names, trace, k, original_question=None, *,
     trace.start("rerank", "Повторный отбор", "Сравниваем вопрос с каждым фрагментом")
     rrf_positions = {key: i for i, key in enumerate(shortlist, 1)}
     logits, device = {}, None
-    note = "Нет кандидатов"
+    note = ""
     if shortlist:
         try:
             values, device = reranker.score_passages(question, [candidates[key]["body"] for key in shortlist])
             logits = dict(zip(shortlist, values, strict=True))
             shortlist = sorted(shortlist, key=lambda key: -logits[key])
-            note = f"BGE-reranker-v2-m3 · {device.upper()}"
         except Exception:
             log.warning("Cross-encoder unavailable", exc_info=True)
-            note = "Кросс-энкодер недоступен · сохранён порядок RRF"
+            note = " · сохранён исходный порядок"
     selected = shortlist[:k]
-    trace.finish("rerank", f"{note} · отобрано {len(selected)} из {len(shortlist)}",
+    trace.finish("rerank", f"Отобрано {len(selected)} из {len(shortlist)}{note}",
                  metric="cross_encoder" if logits else "rrf", device=device,
                  model=reranker.MODEL if logits else None,
                  hits=[{**merged[key], "rrf_rank": rrf_positions[key], "rank": i, "selected": key in selected,

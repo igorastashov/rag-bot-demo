@@ -19,12 +19,24 @@ log = logging.getLogger(__name__)
 folder = workspace.root / "jobs"
 document_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="documents")
 graph_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="graphs")
+large_graph_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="document-graphs")
 table_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tables")
-FIELDS = "id, kind, name, stage, done, total, detail"
 
 
 def _dispatch(row):
-    pool = {"graph":graph_worker, "tables":table_worker}.get(row["kind"], document_workers)
+    if row["kind"] == "graph":
+        pool = graph_worker  # LightRAG requires exclusive access to its global event loop and stores.
+        if os.getenv("GRAPH_BACKEND", "lightrag").lower() != "simple":
+            from .document_graph import large_graph_on_disk
+            try:
+                payload = json.loads((folder / (row["id"] + ".input")).read_bytes())
+                if large_graph_on_disk(row["session"], payload["ids"]):
+                    pool = large_graph_workers
+            except (OSError, ValueError, KeyError):
+                # Let the normal worker record the failure against this job.
+                pass
+    else:
+        pool = table_worker if row["kind"] == "tables" else document_workers
     pool.submit(_run, dict(row))
 
 
@@ -39,7 +51,10 @@ def restore():
 
 def activity(sid):
     with workspace.database() as db:
-        rows = [dict(row) for row in db.execute(f"SELECT {FIELDS}, signature FROM jobs WHERE session=? ORDER BY rowid", (sid,))]
+        # Source excerpts are fetched only by an open graph dialog when the block count changes.
+        rows = [dict(row) for row in db.execute(
+            "SELECT id,kind,name,stage,done,total,CASE WHEN stage='graph_blocks' THEN '' ELSE detail END AS detail,"
+            " signature FROM jobs WHERE session=? ORDER BY rowid", (sid,))]
     # Read the manifest after the jobs so a ready upload is visible in this snapshot.
     documents = list_documents(sid)
     if structured_tables.SOCKET:
@@ -61,6 +76,17 @@ def activity(sid):
         if row["kind"] == "graph":
             row["current"] = signature == graph_key
     return {"jobs": rows, "documents": [asdict(doc) for doc in documents]}
+
+
+def graph_preview(sid, jid):
+    with workspace.database() as db:
+        row = db.execute("SELECT stage,detail FROM jobs WHERE id=? AND session=? AND kind='graph'",
+                         (jid, sid)).fetchone()
+    if row is None:
+        raise KeyError(jid)
+    if row["stage"] != "graph_blocks" or not row["detail"]:
+        return []
+    return json.loads(row["detail"]).get("facts", [])
 
 
 def _schedule_tables(sid, doc, name):

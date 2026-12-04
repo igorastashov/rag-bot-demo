@@ -302,6 +302,14 @@ def job_result(job_id: UUID, sid: str = Depends(owned_session)):
     return result
 
 
+@app.get("/api/sessions/{session_id}/jobs/{job_id}/graph-preview")
+def graph_preview(job_id: UUID, sid: str = Depends(owned_session)):
+    try:
+        return {"facts": jobs.graph_preview(sid, str(job_id))}
+    except KeyError:
+        raise HTTPException(404, "Задание не найдено.")
+
+
 @app.post("/api/sessions/{session_id}/jobs/{job_id}/retry", status_code=202)
 def retry_job(job_id: UUID, sid: str = Depends(owned_session)):
     if not jobs.retry(sid, str(job_id)):

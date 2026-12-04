@@ -31,6 +31,8 @@ def _unique_windows(sequence, size):
 
 def _align(logical, physical):
     """Use context to disambiguate repeated words, including overlaps between adjacent windows."""
+    if logical == physical:
+        return {i:i for i in range(len(logical))}
     possible = defaultdict(set)
     reverse = defaultdict(set)
     for size in (7, 4, 2, 1):
@@ -42,13 +44,21 @@ def _align(logical, physical):
             for a, b in zip(range(i,i+size),range(j,j+size)):
                 possible[a].add(b)
                 reverse[b].add(a)
-    return {i:j for i, js in possible.items() if len(js) == 1
-            for j in js if len(reverse[j]) == 1}
+    fixed = {i:j for i, js in possible.items() if len(js) == 1
+             for j in js if len(reverse[j]) == 1}
+    # Repeated table entries can be too far from a unique word. Preserve their
+    # ordinals only inside identical stretches bounded by the same matched words.
+    ordered = [(-1,-1), *sorted(fixed.items()), (len(logical),len(physical))]
+    if all(b[1] > a[1] for a,b in zip(ordered,ordered[1:])):
+        for (i,j),(stop,end) in zip(ordered,ordered[1:]):
+            if stop-i > 1 and stop-i == end-j and logical[i+1:stop] == physical[j+1:end]:
+                fixed.update((i+k,j+k) for k in range(1,stop-i))
+    return fixed
 
 
 def _page_alignment(text, valid, words):
     lo, hi = min(r["start"] for r in valid), max(r["stop"] for r in valid)
-    logical = _units(((m.group(),m.start(),m.end()) for m in re.compile(r"\S+").finditer(text,lo,hi)),
+    logical = _units(((m.group(),m.start(),m.end()) for m in re.compile(r"[^\s\x00-\x1f\x7f-\x9f]+").finditer(text,lo,hi)),
                      lambda end,start: "\n" not in text[end:start])
     physical = _units(((w[0],i,i+1) for i,w in enumerate(words)),
                       lambda end,start: abs(words[end-1][2]-words[start][2]) <= .5*(words[start][4]-words[start][2])
