@@ -213,8 +213,16 @@ def check_comparison_evidence():
                      "table":"\n".join(row["quote"] for row in rows.values())})
     t.rows[1] = rows
     action = CompareColumns(document="D1",page=4,first="from",second="to")
-    t.make_section(ComparisonSelection(first="from",second="to",rows=[1,2],total=3,additive=True,covers_question=True),
-                   rows,parent,action,record)
+    selection=ComparisonSelection(direction="keep",endpoint_rows=[],rows=[1,2],total=3,additive=True,covers_question=True)
+    assert selection.endpoints(action,rows)==("from","to")
+    assert selection.model_copy(update={"direction":"transpose","endpoint_rows":[2,1]}).endpoints(action,rows)==("B","A")
+    try:
+        CompareColumns(document="D1",page=4,first="Measure",second="measure")
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("A repeated measure is not a pair of endpoints.")
+    t.make_section(selection,rows,parent,action,record)
     assert t.ready_marker == "{{S1}}"
     draft = Finish(answer="{{S1}}",facts=[],citations=[],confidence="high")
     final,_ = t.expand(draft)

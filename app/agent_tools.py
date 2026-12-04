@@ -62,14 +62,30 @@ class CompareColumns(Schema):
     first: str = Field(min_length=1,max_length=80,description="Exact printed starting point requested in the question. May be a row label or a column header.")
     second: str = Field(min_length=1,max_length=80,description="Exact printed endpoint requested in the question, on the same axis as first.")
 
+    @model_validator(mode="after")
+    def distinct_endpoints(self):
+        if not self.first.strip() or not self.second.strip() or self.first.strip().casefold()==self.second.strip().casefold():
+            raise ValueError("Укажите две разные подписи начального и конечного замеров. Наименование самого показателя их не заменяет.")
+        return self
+
 
 class ComparisonSelection(Schema):
-    first: str = Field(min_length=1,max_length=80,description="Verbatim printed label of the starting measurement requested by the user. May be a row label.")
-    second: str = Field(min_length=1,max_length=80,description="Verbatim printed label of the ending measurement requested by the user. Preserve the direction of change.")
+    direction: Literal["keep","reverse","transpose"] = Field(description="Keep the two measured conditions from the tool if they match the question. Reverse only for opposite order. Transpose only when two distinct data rows are the requested endpoints.")
+    endpoint_rows: list[int] = Field(max_length=2,description="For transpose only, the two distinct R numbers of the starting and ending measurements. Otherwise empty.")
     rows: list[int] = Field(max_length=100,description="IDs of all independent rows requested, including rows with missing values. Follow the relevant section across panels. Exclude subtotals and unrelated measures. Empty if unsure.")
     total: int | None = Field(description="Separate published total row ID for that same measure, if present")
     additive: bool = Field(description="True when the selected independent categories can be added in the same unit, even without a published total or with a missing measurement. Do not add percentages or nested categories.")
     covers_question: bool = Field(description="True only when this table, its individual changes, extrema, sums and reconciliation fully answer every part of the user's question in the requested format. False for another measure, an explanation, a missing section, or a requested chart.")
+
+    def endpoints(self, action, evidence):
+        if self.direction == "keep":
+            return action.first, action.second
+        if self.direction == "reverse":
+            return action.second, action.first
+        ids = self.endpoint_rows
+        if len(set(ids))!=2 or any(i not in evidence for i in ids):
+            raise ValueError("Для сравнения по строкам укажите две разные строки из таблицы.")
+        return tuple(evidence[i]["quote"].rsplit(" | ",2)[0] for i in ids)
 
 
 class DataPoint(Operand):
