@@ -46,6 +46,48 @@ def _align(logical, physical):
             for j in js if len(reverse[j]) == 1}
 
 
+def _page_alignment(text, valid, words):
+    lo, hi = min(r["start"] for r in valid), max(r["stop"] for r in valid)
+    logical = _units(((m.group(),m.start(),m.end()) for m in re.compile(r"\S+").finditer(text,lo,hi)),
+                     lambda end,start: "\n" not in text[end:start])
+    physical = _units(((w[0],i,i+1) for i,w in enumerate(words)),
+                      lambda end,start: abs(words[end-1][2]-words[start][2]) <= .5*(words[start][4]-words[start][2])
+                      and _continuous([end-1,start],words))
+    return logical, physical, _align([t for t,_,_ in logical], [t for t,_,_ in physical])
+
+
+def quote_locations(sid, doc, page, anchors, spans, words):
+    data = passages.read_document(sid, doc)
+    text = data["text"]
+    rows = [r for r in data["chunks"] if r["page"] == page and 0 <= r["start"] < r["stop"] <= len(text)]
+    if not rows:
+        return {}
+    left, right = min(r["start"] for r in rows), max(r["stop"] for r in rows)
+    verified = [(a,b) for a,b in spans if left <= a < b <= right and b-a <= 4000 and text[a:b] in anchors]
+    if not verified:
+        return {}
+    logical, physical, align = _page_alignment(text, rows, words)
+    found = {}
+    for a,b in verified:
+        covered = [i for i,(_,start,stop) in enumerate(logical) if start < b and stop > a]
+        runs = []
+        prior = None
+        for i in covered:
+            if i not in align or logical[i][1] < a or logical[i][2] > b:
+                continue
+            ids = list(range(*physical[align[i]][1:]))
+            if prior != i-1 or not runs or ids[0] != runs[-1][-1]+1 or not _continuous([runs[-1][-1], ids[0]], words):
+                runs.append([])
+            runs[-1].extend(ids)
+            prior = i
+        runs = [ids for ids in runs if len(ids) >= 2 or len(covered) == 1]
+        if runs:
+            placed = {w for ids in runs for w in ids}
+            complete = all(i in align and set(range(*physical[align[i]][1:])) <= placed for i in covered)
+            found[text[a:b]] = (runs, not complete)
+    return found
+
+
 def page_index(sid, doc, page, chunk_index=None, channels=(), matches=(), spans=(), search=False):
     data = passages.read_document(sid, doc)
     rows = [r for r in data["chunks"] if r["page"] == page]
@@ -58,15 +100,8 @@ def page_index(sid, doc, page, chunk_index=None, channels=(), matches=(), spans=
               "unplaced":sum(r not in valid for r in selected)}
     if not owners:
         return result
-    lo, hi = min(r["start"] for r in valid), max(r["stop"] for r in valid)
-    text = data["text"]
-    logical = _units(((m.group(),m.start(),m.end()) for m in re.compile(r"\S+").finditer(text,lo,hi)),
-                     lambda end,start: "\n" not in text[end:start])
     words = page_words(sid, doc, page)
-    physical = _units(((w[0],i,i+1) for i,w in enumerate(words)),
-                      lambda end,start: abs(words[end-1][2]-words[start][2]) <= .5*(words[start][4]-words[start][2])
-                      and _continuous([end-1,start],words))
-    align = _align([t for t,_,_ in logical], [t for t,_,_ in physical])
+    logical, physical, align = _page_alignment(data["text"], valid, words)
     starts, stops = [a for _,a,_ in logical], [b for _,_,b in logical]
     lexical = set()
     for a,b in matches:

@@ -81,7 +81,7 @@ def page_words(sid, doc, page):
     return words
 
 
-def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_excerpt=False):
+def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_excerpt=False, quote_spans=()):
     x0, y0, x1, y1 = BOX[region]
     words = [w for w in page_words(sid, doc, page) if x0 <= (w[1]+w[3])/2 <= x1 and y0 <= (w[2]+w[4])/2 <= y1]
     tokenize = literal_tokens if exact_only else tokens
@@ -112,6 +112,7 @@ def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_ex
         groups.append({"text": " ".join(w[0] for w in boxes),
                        "boxes": [[round(v, 5) for v in w[1:]] for w in boxes]})
     mode = "quotes"
+    aligned = None
     for a in anchors:
         needle = tokenize(a)
         ids = match(needle)
@@ -136,6 +137,15 @@ def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_ex
                             ids = candidate
                     if ids:
                         mode = "graph_excerpt"
+        if not ids and exact_only and quote_spans and region == "full":
+            from .index_marks import quote_locations
+            if aligned is None:
+                aligned = quote_locations(sid, doc, page, anchors, quote_spans, words)
+            runs, partial = aligned.get(a, ([], False))
+            for run in runs:
+                add(run)
+            if partial:
+                mode = "quote_excerpt"
         if not ids and not exact_only:
             # A merged cell can span several rows. Locate the exact adjacent
             # cells that are present on a row, without painting the intervening rows.

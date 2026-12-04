@@ -136,6 +136,7 @@ def upload_document(sid: str = Depends(owned_session), file: UploadFile | None =
 class MarkRequest(BaseModel):
     exact_only: bool = False
     graph_span: tuple[int,int] | None = None
+    quote_spans: list[tuple[int,int]] = Field(default_factory=list, max_length=60)
     anchors: list[str] = Field(default_factory=list, max_length=60)
     fallback: str = Field(default="", max_length=14000)
     region: Region = "full"
@@ -182,7 +183,8 @@ def page_marks(document_id: str, page: int, body: MarkRequest, sid: str = Depend
             data = passages.read_document(sid, document_id)
             pages = {r["page"] for r in data["chunks"] if 0 <= r["start"] < b and r["stop"] > a}
             graph_excerpt = pages == {page} and 0 <= a < b <= len(data["text"]) and data["text"][a:b] == anchors[0]
-        return locate(sid, document_id, page, anchors, body.fallback, body.region, body.exact_only, graph_excerpt)
+        spans = [body.graph_span, *body.quote_spans] if graph_excerpt else body.quote_spans
+        return locate(sid, document_id, page, anchors, body.fallback, body.region, body.exact_only, graph_excerpt, spans)
     except (FileNotFoundError, ValueError, IndexError):
         raise HTTPException(404, "Страница не найдена.")
 

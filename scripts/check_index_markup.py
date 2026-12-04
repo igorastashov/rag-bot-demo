@@ -60,6 +60,20 @@ def check():
             assert not marked(quote),quote
         words[3:] = [("Следующая",.10,.205,.18,.225),("строка.",.19,.205,.25,.225)]
         assert marked("PNK/74\nСледующая строка.")
+    quote = "Первый рейс 14. Последний рейс 27."
+    doc = {"text":quote, "chunks":[{"seq":0,"page":1,"start":0,"stop":len(quote)}]}
+    rows = [["Первый","рейс","14.","Колонка"], ["Последний","рейс","27.","справа"]]
+    words = [(word,x*.08,y*.04,(x+1)*.08,y*.04+.025)
+             for y,row in enumerate(rows) for x,word in enumerate(row)]
+    with patch.object(index_marks.passages,"read_document",return_value=doc), patch.object(page_marks,"page_words",return_value=words):
+        def place(span):
+            return page_marks.locate("s","d",1,[quote],"","full",True,quote_spans=[span])["marks"]
+        # Two columns whose physical reading order cannot match the whole quote.
+        rows_found = place((0,len(quote)))
+        assert [x["text"] for x in rows_found] == ["Первый рейс 14.","Последний рейс 27."]
+        assert not place((1,len(quote)))
+        words[6] = ("−27.", *words[6][1:])
+        assert all("27" not in x["text"] for x in place((0,len(quote))))
     print("Sentence and table boundaries, complete source coverage, overlap and separate search marks verified.")
 
 

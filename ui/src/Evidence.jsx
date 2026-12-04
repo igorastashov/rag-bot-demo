@@ -227,15 +227,23 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText,
     const cited = context.filter(s => s.document_id === id && s.page === page && (s.anchors?.length ||
       answerText.includes('#source-' + s.number + ')')));
     const refs = [...new Set([...current, ...cited])];
-    const anchors = refs.flatMap(s => [...(s.anchors || []), ...(s.quotes || []).map(
-      ([a,b]) => Array.from(s.text || '').slice(a,b).join(''))]);
+    const anchors = new Set(refs.flatMap(s => s.anchors || []));
+    const quoteSpans = [];
+    for (const ref of refs) {
+      const body = Array.from(ref.text || '');
+      const base = (ref.context_span || ref.span)?.[0];
+      for (const [a,b] of ref.quotes || []) {
+        anchors.add(body.slice(a,b).join(''));
+        if (base != null) quoteSpans.push([base+a,base+b]);
+      }
+    }
     // Historical turns may have a page or a chunk but no saved evidence quotes.
-    const candidate = current[0]?.chunk_index != null && !anchors.length && !cited.length;
+    const candidate = current[0]?.chunk_index != null && !anchors.size && !cited.length;
     const fallback = candidate ? (source.text || source.preview || '') : refs.length ?
       (answerText || current[0]?.preview || current[0]?.text || '') : '';
     const exactOnly = source.kind==='graph' || source.view==='answer';
     fetch(location + '/marks', { method: 'POST', signal: ctrl.signal, headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({anchors: anchors.slice(0,60), exact_only:exactOnly, graph_span:source.kind==='graph' && page===initialPage ? source.span : null,
+      body: JSON.stringify({anchors: [...anchors].slice(0,60), quote_spans:quoteSpans.slice(0,60), exact_only:exactOnly, graph_span:source.kind==='graph' && page===initialPage ? source.span : null,
         fallback: exactOnly ? '' : fallback.slice(0,14000),
         region: refs.length === 1 ? refs[0].region || 'full' : 'full'}) })
       .then(async r => { if (!r.ok) throw Error(); return r.json(); })
@@ -278,7 +286,7 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText,
         <button className="source-link" onClick={showText}>Открыть разметку в тексте</button> : null}
     </div>}
     {!layers && (!browsing || error) && <p className="reader-location" aria-live="polite">{error || (!result ? 'Находим строки на странице…' :
-      groups.length ? result.mode === 'graph_excerpt' ? 'Выделена совпавшая часть цитаты. Вся цитата доступна в извлечённом тексте.' :
+      groups.length ? ['graph_excerpt','quote_excerpt'].includes(result.mode) ? 'Выделена совпавшая часть цитаты. Вся цитата доступна в извлечённом тексте.' :
         source.kind === 'graph' ? 'Жёлтым отмечен текст источника связи.' : result.mode === 'fragment' ? 'Жёлтым выделены строки открытого фрагмента поиска.' :
         result.mode === 'cells' ? 'Жёлтым выделены совпавшие ячейки строки.' :
         result.mode === 'quotes' ? 'Жёлтым выделены найденные в оригинале цитаты и значения из ответа.' :
