@@ -213,7 +213,9 @@ def check_comparison_evidence():
                      "table":"\n".join(row["quote"] for row in rows.values())})
     t.rows[1] = rows
     action = CompareColumns(document="D1",page=4,first="from",second="to")
-    t.make_section(ComparisonSelection(rows=[1,2],total=3,additive=True),rows,parent,action,"tool-2",record)
+    t.make_section(ComparisonSelection(first="from",second="to",rows=[1,2],total=3,additive=True,covers_question=True),
+                   rows,parent,action,record)
+    assert t.ready_marker == "{{S1}}"
     draft = Finish(answer="{{S1}}",facts=[],citations=[],confidence="high")
     final,_ = t.expand(draft)
     linked = {int(n) for n in re.findall(r"\[(\d+)\]",final.answer)}
@@ -223,10 +225,8 @@ def check_comparison_evidence():
     t.attach_marks(sources,selected)
     assert [s["text"] for s in sources[0]["evidence_marks"]]==["A","B","Printed total"]
     assert [s["text"] for s in sources[1]["evidence_marks"]]==["A"]
-    trace=Trace(lambda _: None)
-    trace.start("tool-2","comparison")
-    assert t.partial(sources,{"record":"D1"},trace)==final.answer
-    assert len(trace.steps["tool-2"]["partial_quotes"])==6
+    feedback = "Нужно проверить направление сравнения. " * 12
+    assert Verdict(decision="feedback",finding=feedback).finding == feedback
 
 
 def check_truncated_json():

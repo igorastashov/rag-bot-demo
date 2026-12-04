@@ -3,7 +3,6 @@ from dataclasses import dataclass
 import re
 
 from .agent_tools import Citation
-from .citations import verify
 from .column_comparison import answer_table, selection_results
 
 
@@ -12,15 +11,15 @@ class TableSection:
     text: str
     citations: list
     summary: dict
-    step: str
 
 
 class ComparisonAnswers:
     def __init__(self):
         self.rows = {}
         self.sections = {}
+        self.ready_marker = None
 
-    def make_section(self, choice, evidence, hit, action, step, record):
+    def make_section(self, choice, evidence, hit, action, record):
         summary = selection_results(choice, evidence)
         links, citations = {}, []
         number = hit["number"]
@@ -39,7 +38,9 @@ class ComparisonAnswers:
         if f"[{number}]" in text:
             citations += [ref.model_copy(update={"source":number}) for ref in citations]
         marker = "{{S"+str(number)+"}}"
-        self.sections[marker] = TableSection(text,citations,summary,step)
+        self.sections[marker] = TableSection(text,citations,summary)
+        if choice.covers_question and len(self.sections)==1:
+            self.ready_marker = marker
         return {**summary, "готовая таблица для ответа":f"Вставь {marker} в finish.answer. Значения, сверка итогов и ссылки будут добавлены автоматически."}
 
     def expand(self, action):
@@ -53,7 +54,9 @@ class ComparisonAnswers:
         if re.search(r"\{\{S\d+\}\}",text):
             raise ValueError("Используйте только маркер таблицы из результата сравнения.")
         if added:
-            action = action.model_copy(update={"answer":text, "citations":[*action.citations,*added]})
+            authored = {int(left or right) for left,right in re.findall(r"\[S?(\d+)\]|\(S(\d+)\)", action.answer)}
+            supplied = [c for c in action.citations if c.source in authored]
+            action = action.model_copy(update={"answer":text, "citations":[*supplied,*added]})
         return action, included
 
     def resolve(self, citations, linked):
@@ -82,23 +85,3 @@ class ComparisonAnswers:
                 for mark in row["marks"]:
                     if mark not in marks:
                         marks.append(mark)
-
-    def partial(self, sources, aliases, trace):
-        # A checked tool result can still be shown when final synthesis failed.
-        # Its status remains partial and the user's question remains unverified.
-        sections = []
-        for section in self.sections.values():
-            links = {ref.source for ref in section.citations}
-            refs, selected = self.resolve(section.citations,links)
-            try:
-                quotes = verify(refs,links,sources,aliases)
-            except ValueError:
-                continue
-            self.attach_marks(sources,selected)
-            for quote in quotes:
-                anchors = sources[quote["source"]-1].setdefault("anchors",[])
-                if quote["quote"] not in anchors:
-                    anchors.append(quote["quote"])
-            trace.update(section.step,partial_quotes=quotes)
-            sections.append(section.text)
-        return "\n\n".join(sections)

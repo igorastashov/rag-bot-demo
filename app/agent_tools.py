@@ -59,14 +59,17 @@ class CompareColumns(Schema):
     tool_name: ClassVar[str] = "compare_columns"
     document: str = Field(description="Document alias D1, D2 etc.")
     page: int = Field(ge=1, description="PDF page containing the table")
-    first: str = Field(min_length=1,max_length=80,description="Exact first column header from the source")
-    second: str = Field(min_length=1,max_length=80,description="Exact second column header from the source")
+    first: str = Field(min_length=1,max_length=80,description="Exact printed starting point requested in the question. May be a row label or a column header.")
+    second: str = Field(min_length=1,max_length=80,description="Exact printed endpoint requested in the question, on the same axis as first.")
 
 
 class ComparisonSelection(Schema):
+    first: str = Field(min_length=1,max_length=80,description="Verbatim printed label of the starting measurement requested by the user. May be a row label.")
+    second: str = Field(min_length=1,max_length=80,description="Verbatim printed label of the ending measurement requested by the user. Preserve the direction of change.")
     rows: list[int] = Field(max_length=100,description="IDs of all independent rows requested, including rows with missing values. Follow the relevant section across panels. Exclude subtotals and unrelated measures. Empty if unsure.")
     total: int | None = Field(description="Separate published total row ID for that same measure, if present")
     additive: bool = Field(description="True when the selected independent categories can be added in the same unit, even without a published total or with a missing measurement. Do not add percentages or nested categories.")
+    covers_question: bool = Field(description="True only when this table, its individual changes, extrema, sums and reconciliation fully answer every part of the user's question in the requested format. False for another measure, an explanation, a missing section, or a requested chart.")
 
 
 class DataPoint(Operand):
@@ -129,7 +132,7 @@ class Plan(Schema):
 
 class Verdict(Schema):
     decision: Literal["ok", "feedback"]
-    finding: str = Field(min_length=1, max_length=300)
+    finding: str = Field(min_length=1, description="Brief reason. Put the specific issue and needed correction first.")
 
 
 class QuestionScope(Schema):
