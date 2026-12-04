@@ -37,7 +37,7 @@ def check():
             assert payload["результаты инструментов"][-1]["error"].startswith("В строке ноября 60")
             assert payload["предыдущий план"][0]["tool"] == "finish"
         if tool == "finish":
-            args.update(facts=[], marks=[{"source":1,"quote":"Ноябрь 60 рублей"}])
+            args.update(facts=[], confidence="high", citations=[{"doc_id":"D1","source":1,"quote":"Ноябрь 60 рублей"}])
         return schema.model_validate({"goal":"Найти оборот за ноябрь", "review":verdict,
             "finding":finding,"change":change,"remaining":[{"task":"Проверить ведомость","tool":tool}],
             "function":{"tool_name_discriminator":tool,**args}})
@@ -82,7 +82,7 @@ def check_plan_scope(compact=False):
             assert payload["инструменты для планирования"] == ["search","read_page","calculate","finish"]
             args = dict(tool_name_discriminator="search",query="вместимость павильон")
         else:
-            args = dict(tool_name_discriminator="finish",answer="42 места [1].",facts=[],marks=[])
+            args = dict(tool_name_discriminator="finish",answer="42 места [1].",facts=[],confidence="high",citations=[dict(source=1,doc_id="D1",quote="Места в зале: 42")])
             if compact:
                 args.update(answer="42 места [1]. В журнале есть также запись предыдущей проверки.",
                             single_value={"value":"42","unit":"места"})
@@ -103,10 +103,11 @@ def check_plan_scope(compact=False):
 
 def check_new_evidence():
     doc = SimpleNamespace(id="route", name="Карта.pdf", pages=1)
-    draft = dict(answer="Переход занимает 8 минут [1].", facts=[], marks=[])
+    draft = dict(answer="Переход занимает 8 минут [1].", facts=[], confidence="high", citations=[dict(source=1,doc_id="D1",quote="Время перехода 8 минут")])
     sequence = iter([("search", dict(query="время перехода")), ("finish", draft),
                      ("read_page", dict(document="D1",page=1,region="full",focus="Проверить подпись")),
-                     ("finish", draft)])
+                     ("finish", {**draft, "answer":"Переход занимает 8 минут [1] [2].",
+                      "citations":draft["citations"] + [dict(source=2,doc_id="D1",quote="Время перехода 8 минут")]})])
 
     def decide(messages, schema, **kwargs):
         if schema is Verdict:
@@ -154,7 +155,7 @@ def check_selection_fallback():
     drafts = iter(["По средам [99].", "По средам.", "По средам [1]."])
     def decide(messages, schema, **kwargs):
         if schema is Finish:
-            return Finish(answer=next(drafts), marks=[], facts=[])
+            return Finish(answer=next(drafts), confidence="high", citations=[dict(source=1,doc_id="D1",quote="Архив открыт по средам")], facts=[])
         if schema is Verdict:
             checks = json.loads(messages[-1]["content"])
             assert [row["номер"] for row in checks["источники"]] == [1]
@@ -182,7 +183,7 @@ def check_missing_operands():
                     right=dict(ref=ref, quote="Февраль 12 минут",value="12"))
     seq = iter([("search",dict(query="цикл февраль март")), ("calculate",delta("S1")), ("calculate",delta("S1")),
                 ("read_page",dict(document="D1", page=2,region="full", focus="Значения по обоим месяцам")),
-                ("calculate",delta("S2")), ("finish",dict(answer="Рост составил 4 минуты [2].", facts=[], marks=[]))])
+                ("calculate",delta("S2")), ("finish",dict(answer="Рост составил 4 минуты [2].", facts=[], confidence="high", citations=[dict(source=2,doc_id="D1",quote=original)]))])
     def decide(messages, schema, **kwargs):
         if schema is Verdict:
             return Verdict(decision="ok",finding="Оба числа из журнала.")
@@ -235,7 +236,7 @@ def check_final_budget(elapsed, expect_verified):
             calls.append((schema, kwargs["timeout"]))
             now[0] += 20
             if schema is Finish:
-                return Finish(answer="В подвале [1].", marks=[], facts=[])
+                return Finish(answer="В подвале [1].", confidence="high", citations=[dict(source=1,doc_id="D1",quote="Коробки хранятся в подвале")], facts=[])
             return Verdict(decision="ok", finding="Место подтверждено складской ведомостью.")
         return schema.model_validate(dict(goal="Установить место хранения", review="initial", change="initial", finding="",
             remaining=[dict(task="Найти место хранения", tool="search")],

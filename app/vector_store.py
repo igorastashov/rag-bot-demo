@@ -1,10 +1,12 @@
+from __future__ import annotations
+
 import uuid
 import logging
 from threading import Lock
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-import chromadb
-from chromadb.api import ClientAPI
+if TYPE_CHECKING:
+    from chromadb.api import ClientAPI
 
 from .config import get_settings
 from .embedder import encode_texts
@@ -20,6 +22,8 @@ def _get_client() -> ClientAPI:
     global _client
     with _client_lock:
         if _client is None:
+            import chromadb
+
             logger.info("Initialising Chroma PersistentClient at %s", _settings.chroma_db_path)
             _client = chromadb.PersistentClient(path=str(_settings.chroma_db_path))
     return _client

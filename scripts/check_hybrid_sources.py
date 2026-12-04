@@ -58,9 +58,10 @@ def check_fusion():
             return {"queries":["огонь на побережье"],"terms":["огонь","ZZ-999"]} if expected is dict else [2,1]
         trace = retrieval.Trace(lambda event: None)
         with patch.object(retrieval, "_model_json", model), patch.object(retrieval, "_semantic", semantic), \
-             patch.object(retrieval, "encode_texts", lambda queries:[[0.0] for _ in queries]):
+             patch.object(retrieval, "encode_texts", lambda queries:[[0.0] for _ in queries]), \
+             patch.object(retrieval.reranker, "score_passages", return_value=([-4.5, 2.0], "cuda")):
             result = retrieval.retrieve("test","маяк",[],{"field":"Полевой журнал"},trace,1,"Откуда виден RX-17?")
-        assert calls == [dict,list]
+        assert calls == [dict]
         lexical_group, = trace.steps["lexical"]["groups"]
         assert "rx-17" in lexical_group["terms"] and "zz-999" not in lexical_group["terms"]
         assert len(trace.steps["semantic"]["groups"]) == 2
@@ -68,7 +69,8 @@ def check_fusion():
         assert both["search"]["channels"] == ["bm25","vector"] and both["span"] == [0,len(bodies[0])]
         assert len(both["search"]["origins"]) == 3
         assert abs(both["score"]-sum(1/(60+o["rank"]) for o in both["search"]["origins"])) < 1e-10
-        assert "score" not in trace.steps["rerank"]["hits"][0] and result[0][1] == bodies[1]
+        top = trace.steps["rerank"]["hits"][0]
+        assert (top["rrf_rank"], top["rank"], top["score"]) == (2, 1, 2.0) and result[0][1] == bodies[1]
         assert result[0][0]["search"]["channels"] == ["vector"]
 
 

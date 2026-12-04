@@ -99,7 +99,11 @@ function RowDetails({ row, steps, renderDetails }) {
         <TaskList items={s.remaining}/> :
         <p>{finish && s.verdict==='ok' && <strong>Проверено. </strong>}{caption(s.calculation?.expression || s.detail) ||
           (row.kind==='plan' ? 'Агент выбирает инструменты и порядок работы.' : s.status === 'active' ? 'Выполняется запрос.' : '')}</p>}
-      {finish && s.checked_sources?.length>0 && <small>Источники проверки {s.checked_sources.map(n=>'['+n+']').join(' ')}</small>}
+      {finish && s.checked_quotes?.length>0 ? <details className="flow-detail">
+        <summary>Проверенные цитаты · {s.checked_quotes.length}</summary>
+        {s.checked_quotes.map((c,i)=><p key={i}>[{c.source}] «{c.quote}»</p>)}
+      </details> : finish && s.checked_sources?.length>0 && <small>Источники проверки {s.checked_sources.map(n=>'['+n+']').join(' ')}</small>}
+      {finish && s.confidence && <small>Уверенность модели - {({high:'высокая',medium:'средняя',low:'низкая'})[s.confidence]}</small>}
       {s.outcome === 'error' && <small className="correction">Требуется исправление</small>}
       {row.review?.finding && <p className="flow-review"><strong>{row.review.verdict === 'feedback' ? 'Что исправить' : 'Оценка шага'}</strong> {caption(row.review.finding)}</p>}
       {row.review?.status==='active' && !row.review.python_phase && <p>Агент сверяет результат с целью и выбирает следующий шаг.</p>}

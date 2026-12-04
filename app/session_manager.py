@@ -10,6 +10,8 @@ class ChatMessage:
     content: str
     sources: list[dict] = field(default_factory=list)
     trace: list[dict] = field(default_factory=list)
+    citations: list[dict] = field(default_factory=list)
+    confidence: str | None = None
 
 
 @dataclass

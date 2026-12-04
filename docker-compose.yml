@@ -26,6 +26,7 @@ services:
     environment:
       RAG_SCOPE: session
       EMBEDDER_DEVICE: ${DROP_RAG_EMBEDDER_DEVICE:-cpu}
+      RERANKER_DEVICE: ${DROP_RAG_RERANKER_DEVICE:-}
     volumes:
       - ./data:/app/data
       - ./models:/app/models:ro

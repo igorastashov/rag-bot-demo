@@ -129,7 +129,8 @@ class Fact(Schema):
     source: int = Field(ge=1, description="Source number supporting this relation")
 
 
-class EvidenceMark(Schema):
+class Citation(Schema):
+    doc_id: str = Field(pattern=r"^D[1-9]\d*$", description="Document alias from this tool result, e.g. D1")
     source: int = Field(ge=1)
     quote: str = Field(min_length=1, max_length=260, description="Exact consecutive words or table cells on the page. One short quote for each decisive row or diagram label.")
 
@@ -144,7 +145,8 @@ class Finish(Schema):
     tool_name: ClassVar[str] = "finish"
     answer: str = Field(min_length=1, max_length=9500, description="Direct answer with inline source references. Match the requested format exactly. Include intermediate work only when the user asks for it.")
     facts: list[Fact] = Field(max_length=4, description="Up to four cited subject-relation-object triples from the answer. Empty if insufficient evidence.")
-    marks: list[EvidenceMark] = Field(max_length=12, description="Precise source phrases or cells to highlight on original pages.")
+    citations: list[Citation] = Field(max_length=24, description="Verbatim evidence for each inline [N]. For an original page use the table or OCR/text layer. Empty only for missing evidence or a clarification.")
+    confidence: Literal["high", "medium", "low"] = Field(description="Evidence strength for the answer. Low if evidence is missing.")
     single_value: SingleValue | None = Field(default=None,
         description="For a requested single numerical answer, give its verified value and unit here. Null for other formats or insufficient evidence.")
 

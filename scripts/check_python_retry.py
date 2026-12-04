@@ -34,7 +34,7 @@ def check(live_repair=False):
     actions = iter([("search", dict(query="Время для A и B")),
                     ("python_analysis", dict(params, code="result = sum(values) / 0")),
                     ("python_analysis", dict(params, code="result = mean(values)")),
-                    ("finish", dict(answer="Среднее время 15 с.", marks=[], facts=[]))])
+                    ("finish", dict(answer="Среднее время 15 с.", confidence="high", citations=[dict(source=1,doc_id="D1",quote="A: 12\nB: 18")], facts=[]))])
 
     def decide(messages, schema, **kwargs):
         if live_repair and t.steps.get("tool-2", {}).get("outcome") == "error":

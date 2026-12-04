@@ -1,7 +1,10 @@
-from typing import List
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, List
 from threading import Lock
 
-from sentence_transformers import SentenceTransformer
+if TYPE_CHECKING:
+    from sentence_transformers import SentenceTransformer
 
 from .config import get_settings
 
@@ -16,6 +19,8 @@ def _get_model() -> SentenceTransformer:
     global _model
     with _model_lock:
         if _model is None:
+            from sentence_transformers import SentenceTransformer
+
             _model = SentenceTransformer(
                 str(_settings.embedder_model_path),
                 device=_settings.embedder_device,

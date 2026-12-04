@@ -44,6 +44,7 @@ function Hits({ hits, onSource, metric, searchView=false, term=null }) {
     return <li key={i} value={hit.rank || i+1}>
       <button className="source-link" onClick={()=>onSource(view)}>{sourceLabel(hit)}</button>
       {hit.selected != null && <small>{hit.selected ? 'Отобран' : 'Вне отбора'}</small>}
+      {metric==='cross_encoder' && <small>Место {hit.rrf_rank} → {hit.rank} · оценка {formatScore(hit.score)}</small>}
       {hit.context_kind==='page_text' && <small>В контексте вся страница · найденных фрагментов: {hit.context_chunks.length}</small>}
       <Excerpt hit={hit} matches={matches}/>
       {!!origins.length && <details className="search-ranks"><summary>Позиции в поиске</summary>

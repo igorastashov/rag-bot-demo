@@ -21,18 +21,6 @@ def answer_with_sources(session_id: str, question: str, k: int = 5, *, document_
         answer, sources = run(session_id, question, docs, session.messages, trace, k)
     else:
         answer, sources = "Добавьте документ или дождитесь окончания обработки.", []
-    quoted = re.findall(r'«([^«»]{12,600})»|“([^“”]{12,600})”', answer)
-    for src in sources:
-        spans = set()
-        for pair in quoted:
-            words = (pair[0] or pair[1]).split()
-            if words:
-                match = re.search(r"\s+".join(map(re.escape, words)), src["text"])
-                if match:
-                    spans.add(match.span())
-        if spans:
-            src["quotes"] = sorted(spans)
-
     def link(match):
         n = int(match.group(1))
         return f"[{n}](#source-{n})" if 1 <= n <= len(sources) else ""
@@ -40,10 +28,11 @@ def answer_with_sources(session_id: str, question: str, k: int = 5, *, document_
     trace.start("context", "Источники агента")
     trace.finish("context", f"Использовано при выборе действий: {len(sources)}", hits=sources)
     trace.start("answer", "Ответ")
-    confirmed = any(s.get("action") == "finish" and s.get("verdict") == "ok" for s in trace.steps.values())
+    confirmed = next((s for s in trace.steps.values() if s.get("action") == "finish" and s.get("verdict") == "ok"), {})
     trace.finish("answer", "Проверка пройдена" if confirmed else answer.split("\n", 1)[0],
                  outcome="verified" if confirmed else "partial")
-    result = ChatMessage("assistant", answer, sources=sources, trace=list(trace.steps.values()))
+    result = ChatMessage("assistant", answer, sources=sources, trace=list(trace.steps.values()),
+                         citations=confirmed.get("checked_quotes", []), confidence=confirmed.get("confidence", "low"))
     session.messages.extend((ChatMessage("user", question), result))
     return result
 
