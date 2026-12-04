@@ -16,6 +16,7 @@ from .llm_client import IncompleteStructuredOutput, structured
 from .page_evidence import inspect_page, REGION_LABEL
 from .document_outline import outline, section_at
 from .citations import verify as verify_citations
+from .citation_repair import repair as repair_quotes
 from .retrieval import retrieve
 from .search_context import expand_pages
 
@@ -258,7 +259,7 @@ def run(sid, question, docs, history, trace, k):
             if observations and sources and monotonic() < deadline:
                 trace.update(planning, detail="Готовим ответ по найденным источникам", code=None, python_phase=None)
                 try:
-                    decision = _answer_only(messages[1], schema, goal, "Не удалось получить план. Проверяем уже найденные источники.")
+                    decision = _answer_only(messages[1], choice_schema((Finish,),tool_catalog), goal, "Не удалось получить план. Проверяем уже найденные источники.")
                 except (TransportError, APIConnectionError, InternalServerError):
                     model_unavailable = True
                     logger.warning("Model unavailable during evidence-only answer", exc_info=True)
@@ -466,7 +467,15 @@ def run(sid, question, docs, history, trace, k):
                 if not citations and (action.confidence != "low" or not limited):
                     raise ValueError("Укажите ссылку [N] и дословную цитату для фактического ответа. Для уточнения или нехватки данных выберите clarification или insufficient_evidence и low.")
                 resolved, selected_rows = comparisons.resolve(action.citations,citations)
-                quotes = verify_citations(resolved, citations, sources, ids)
+                try:
+                    quotes = verify_citations(resolved, citations, sources, ids)
+                except ValueError:
+                    if not citations or finalizing:
+                        raise
+                    trace.update(key,detail="Уточняем дословные цитаты в оригинале")
+                    amended,citations,resolved,quotes = repair_quotes(action.answer,citations,resolved,sources,ids,question,structured)
+                    action = action.model_copy(update={"answer":amended,"citations":resolved})
+                    _,selected_rows = comparisons.resolve(resolved,citations)
                 reviewed = sorted(set(citations)) or list(range(1, len(sources) + 1))
                 excerpt_limit = 8500 if citations else min(8500, 32000 // max(1, len(reviewed)))
                 checks = {"вопрос": original_question, "требование к форме ответа": requested_format,
