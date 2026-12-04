@@ -104,7 +104,7 @@ function RowDetails({ row, steps, renderDetails }) {
         {s.checked_quotes.map((c,i)=><p key={i}>[{c.source}] «{c.quote}»</p>)}
       </details> : finish && s.checked_sources?.length>0 && <small>Источники проверки {s.checked_sources.map(n=>'['+n+']').join(' ')}</small>}
       {finish && s.confidence && <small>Уверенность модели - {({high:'высокая',medium:'средняя',low:'низкая'})[s.confidence]}</small>}
-      {s.outcome === 'error' && <small className="correction">Требуется исправление</small>}
+      {s.outcome === 'error' && s.reason !== 'model_unavailable' && <small className="correction">Требуется исправление</small>}
       {row.review?.finding && <p className="flow-review"><strong>{row.review.verdict === 'feedback' ? 'Что исправить' : 'Оценка шага'}</strong> {caption(row.review.finding)}</p>}
       {row.review?.status==='active' && !row.review.python_phase && <p>Агент сверяет результат с целью и выбирает следующий шаг.</p>}
       {(python.code || python.analysis?.code) && <section className="python-run" aria-label="Код Python">
@@ -189,7 +189,8 @@ function FlowRail({rows, running, selected, onSelect}) {
     const s = row.step;
     const state = row===running ? 'active' : s.outcome==='error' ? 'error' : s.status;
     const label = s.id==='question'?'Вопрос':s.title;
-    const hint = {active:'В работе',planned:'В плане',superseded:'Шаг не выполнялся',error:'Требует исправления',done:'Завершено'}[state];
+    const hint = s.reason === 'model_unavailable' ? s.detail :
+      {active:'В работе',planned:'В плане',superseded:'Шаг не выполнялся',error:'Требует исправления',done:'Завершено'}[state];
     return <li key={row.key} className={'flow-row '+classes} style={position} data-state={state}>
       <button type="button" aria-pressed={selected?.key===row.key} aria-current={row===running?'step':undefined}
         aria-label={label} aria-description={hint} title={[hint,row.task || label].filter(Boolean).join(' · ')}
@@ -225,7 +226,7 @@ export function FlowView({ steps = [], live, renderDetails }) {
   const finished = steps.find(s=>s.id==='answer');
   const activeTitle = pythonPhases[active?.python_phase] || (active && /(?:^|-)vectors$/.test(active.id) ? 'По смыслу' : active?.title);
   const status = live ? (activeTitle || (finished ? 'Сохраняем ответ' : rows.length ? 'Продолжаем работу' : 'Принимаем вопрос')) :
-    (finished?.outcome==='partial' ? 'Завершено с ограничениями' : 'Завершено');
+    (finished?.outcome==='partial' ? (steps.some(s=>s.reason==='model_unavailable') ? 'Модель недоступна' : 'Завершено с ограничениями') : 'Завершено');
   return <section className={'trace'+(live?' live':'')} aria-label="Ход поиска">
     <header className="flow-heading">
       <button className="flow-disclosure" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>

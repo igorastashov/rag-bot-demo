@@ -26,7 +26,7 @@ def answer_with_sources(session_id: str, question: str, k: int = 5, *, document_
         return f"[{n}](#source-{n})" if 1 <= n <= len(sources) else ""
     answer = re.sub(r"\[(\d+)\](?:\(#source-\d+\))?", link, answer)
     trace.start("context", "Источники агента")
-    trace.finish("context", f"Использовано при выборе действий: {len(sources)}", hits=sources)
+    trace.finish("context", f"Источников в подборке: {len(sources)}", hits=sources)
     trace.start("answer", "Ответ")
     confirmed = next((s for s in trace.steps.values() if s.get("action") == "finish" and s.get("verdict") == "ok"), {})
     trace.finish("answer", "Проверка пройдена" if confirmed else answer.split("\n", 1)[0],

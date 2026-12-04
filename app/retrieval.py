@@ -85,13 +85,13 @@ def _ref(hit, names, span, origins, matches=()):
     return ref
 
 
-def retrieve(sid, question, history, names, trace, k, original_question=None):
-    trace.start("queries", "Поисковые формулировки", "Подбираем варианты вопроса")
+def retrieve(sid, question, history, names, trace, k, original_question=None, *, local_only=False):
+    trace.start("queries", "Поисковые формулировки", "Используем исходный вопрос" if local_only else "Подбираем варианты вопроса")
     queries = [question]
     words = []
     try:
-        all_fit = passages.fits_result_limit(sid, names, min(k, SEARCH_K))
-        expansion = {} if all_fit else _model_json(
+        all_fit = not local_only and passages.fits_result_limit(sid, names, min(k, SEARCH_K))
+        expansion = {} if local_only or all_fit else _model_json(
             "Составь до двух коротких самостоятельных поисковых запросов по вопросу пользователя. "
             "Выдели дословные цитаты, имена, предметные термины, числа и обозначения, полезные для поиска. "
             "Сохраняй смысл, не придумывай значения. Верни только JSON с двумя массивами строк: queries и terms.",
@@ -111,7 +111,7 @@ def retrieve(sid, question, history, names, trace, k, original_question=None):
     except Exception:
         log.warning("Query expansion unavailable", exc_info=True)
         note = "Использован исходный вопрос · переформулирование недоступно"
-    trace.finish("queries", note, queries=queries)
+    trace.finish("queries", "Поиск по исходному вопросу" if local_only else note, queries=queries)
     # Keep the user's terms even when the planner or expansion omitted them.
     originals = [original_question or question, *queries]
     available_terms = lexical.query_terms(originals)

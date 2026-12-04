@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from httpx import ReadTimeout
+from httpx import ConnectError, ReadTimeout
 from pydantic import ValidationError
 
 from app import document_agent, passages
@@ -173,6 +173,27 @@ def check_selection_fallback():
     print("Drafts with invented or absent citations rejected, corrected draft went through the normal verifier")
 
 
+def check_disconnected_planner():
+    doc = SimpleNamespace(id="manual", name="Manual.txt", pages=None)
+    hit = (dict(document_id=doc.id, name=doc.name, page=None, chunk_index=3), "Switch K controls the fan.")
+    question = "Which switch controls the fan?"
+    for matches in ([hit], []):
+        trace = Trace(lambda _: None)
+        with patch.object(document_agent, "structured", side_effect=ConnectError("offline")) as model, \
+             patch.object(document_agent, "retrieve", return_value=matches) as search:
+            answer, sources = document_agent.run("isolated", question, [doc], [], trace, 5)
+        model.assert_called_once()
+        search.assert_called_once()
+        assert search.call_args.args[:4] == ("isolated", question, [], {doc.id: doc.name})
+        assert search.call_args.kwargs == {"local_only": True}
+        assert trace.steps["plan-1"]["detail"] == "Сервер модели временно недоступен"
+        assert "plan-2" not in trace.steps and trace.steps["tool-1"]["action"] == "search"
+        assert "недоступен" in answer and "Switch K" not in answer and "[1]" not in answer
+        assert len(sources) == len(matches) and ("фрагменты" in answer) == bool(sources)
+        if sources:
+            assert sources[0]["text"] == hit[1] and sources[0]["view"] == "search"
+
+
 def check_missing_operands():
     doc = SimpleNamespace(id="meter", name="Журнал.pdf", pages=3)
     hit = (dict(document_id=doc.id,name=doc.name,page=2,chunk_index=0), "Время цикла начало строки обрезано")
@@ -286,6 +307,7 @@ if __name__ == "__main__":
     check_new_evidence()
     check_row_boundaries()
     check_selection_fallback()
+    check_disconnected_planner()
     check_missing_operands()
     check_wrapped_quote()
     check_uncited_limit()

@@ -187,6 +187,7 @@ def run(sid, question, docs, history, trace, k):
         def show_code(code):
             trace.update(planning, python_phase="writing", code=code)
         decision = None
+        model_unavailable = False
         try:
             try:
                 if finalizing:
@@ -209,17 +210,41 @@ def run(sid, question, docs, history, trace, k):
                 messages.append({"role":"user", "content":"Предыдущий выбор не прошёл проверку: " + issues +
                                  ". Сформируй исправленное действие в пределах схемы."})
                 decision = structured(messages, schema)
-        except (InternalServerError, TransportError, APIConnectionError, ValidationError):
+        except (InternalServerError, TransportError, APIConnectionError, ValidationError) as exc:
+            model_unavailable = not isinstance(exc, ValidationError)
             logger.warning("Structured tool selection unavailable", exc_info=True)
             if observations and sources and monotonic() < deadline:
                 trace.update(planning, detail="Готовим ответ по найденным источникам", code=None, python_phase=None)
                 try:
                     decision = _answer_only(messages[1], schema, goal, "Не удалось получить план. Проверяем уже найденные источники.")
+                except (TransportError, APIConnectionError, InternalServerError):
+                    model_unavailable = True
+                    logger.warning("Model unavailable during evidence-only answer", exc_info=True)
                 except Exception:
                     logger.warning("Evidence-only answer unavailable", exc_info=True)
         except Exception:
             logger.warning("Unable to select a schema-valid document action", exc_info=True)
         if decision is None:
+            if model_unavailable:
+                trace.finish(planning, "Сервер модели временно недоступен", outcome="error", reason="model_unavailable")
+                if not sources and not searches and not finalizing:
+                    trace.start(key, "Поиск в документах", question, action="search", plan=planning)
+                    try:
+                        selected = retrieve(sid, question, history, names, SearchTrace(trace, "", key),
+                                            k, original_question, local_only=True)
+                        for ref, body in selected:
+                            record({**ref, "text": body, "view": "search"})
+                        trace.finish(key, f"Найдено фрагментов: {len(sources)}", hits=sources)
+                    except Exception:
+                        logger.exception("Local document search failed")
+                        for step in list(trace.steps.values()):
+                            if step.get("parent") == key and step["status"] == "active":
+                                trace.finish(step["id"], "Поиск прерван", outcome="error")
+                        trace.finish(key, "Не удалось завершить поиск", outcome="error")
+                answer = "Сервер модели временно недоступен. Повторите вопрос позже."
+                if sources:
+                    answer += " Сейчас можно открыть найденные фрагменты."
+                break
             trace.finish(planning, "Модель не вернула действие по схеме", outcome="error")
             if index < 2:
                 continue
