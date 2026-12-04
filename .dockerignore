@@ -1,22 +1,12 @@
-.venv
-__pycache__
-*.pyc
-*.pyo
-*.pyd
-.git
-.gitignore
-terminals
-
-# Логи и артефакты
-*.log
-data/chroma_db
-data/pdf_storage
-data/lightrag_storage
-data/graphs
-
-# Кэш/временные файлы
-.mypy_cache
-.pytest_cache
-.DS_Store
-
-
+*
+!Dockerfile
+!requirements.txt
+!app/
+!app/*.py
+!ui/
+!ui/package.json
+!ui/package-lock.json
+!ui/index.html
+!ui/vite.config.js
+!ui/src/
+!ui/src/**

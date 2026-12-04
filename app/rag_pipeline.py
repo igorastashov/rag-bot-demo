@@ -1,80 +1,41 @@
-from typing import List
-import logging
+"""Document agent entry point, persisted citations and execution trace."""
+import re
 
-from .config import get_settings
-from .llm_client import chat as llm_chat
-from .session_manager import ChatMessage, get_session, append_message
-from .vector_store import search as vector_search
-
-
-logger = logging.getLogger(__name__)
-_settings = get_settings()
-
-
-SYSTEM_PROMPT = (
-    "You are a helpful assistant that answers user questions based on the "
-    "conversation history and optional retrieved context from user-provided PDFs. "
-    "If the retrieved context is relevant, ground your answer in it; "
-    "if not, answer to the best of your knowledge and say when information "
-    "is not available in the documents."
-)
-
-
-def _build_messages(
-    session_messages: List[ChatMessage],
-    user_question: str,
-    retrieved_context: str | None,
-) -> List[dict]:
-    messages: List[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
-
-    # Include prior conversation as chat history (light history-aware RAG)
-    for msg in session_messages:
-        if msg.role not in ("user", "assistant"):
-            continue
-        messages.append({"role": msg.role, "content": msg.content})
-
-    if retrieved_context:
-        context_block = (
-            "Here is additional context retrieved from the user's documents:\n\n"
-            f"{retrieved_context}\n\n"
-            "Use this context when answering if it is relevant."
-        )
-        messages.append({"role": "system", "content": context_block})
-
-    messages.append({"role": "user", "content": user_question})
-    return messages
+from .document_agent import run
+from .document_ingestion import list_documents
+from .retrieval import Trace
+from .session_manager import ChatMessage, get_session
 
 
 def answer_question(session_id: str, question: str, k: int = 5) -> str:
-    """
-    Run a history-aware RAG pipeline for the given session and user question.
-    """
-    logger.info("answer_question called for session %s with question: %s", session_id, question)
+    return answer_with_sources(session_id, question, k).content
+
+
+def answer_with_sources(session_id: str, question: str, k: int = 5, *, document_ids=None, emit=None) -> ChatMessage:
     session = get_session(session_id)
-
-    # 1) RAG retrieval from appropriate Chroma collection
-    docs, metas = vector_search(question, session_id=session_id, k=k)
-    logger.info(
-        "Retrieved %d document(s) from vector store for session %s",
-        len(docs),
-        session_id,
-    )
-    retrieved_context = "\n\n---\n\n".join(docs) if docs else None
-
-    # 2) Build messages with history + retrieved context
-    messages = _build_messages(session.messages, question, retrieved_context)
-
-    # 3) Call LLM
-    answer = llm_chat(messages)
-    logger.info("LLM answered for session %s (response length=%d chars)", session_id, len(answer))
-
-    # 4) Update session history
-    append_message(session_id, "user", question)
-    append_message(session_id, "assistant", answer)
-
-    return answer
-
-
-__all__ = ["answer_question"]
+    trace = Trace(emit or (lambda event: None))
+    docs = [doc for doc in list_documents(session_id) if document_ids is None or doc.id in document_ids]
+    trace.start("question", "Вопрос получен")
+    trace.finish("question", f"Документов для агента: {len(docs)}", queries=[question])
+    if docs:
+        answer, sources = run(session_id, question, docs, session.messages, trace, k)
+    else:
+        answer, sources = "Добавьте документ или дождитесь окончания обработки.", []
+    def link(match):
+        n = int(match.group(1))
+        return f"[{n}](#source-{n})" if 1 <= n <= len(sources) else ""
+    answer = re.sub(r"\[(\d+)\](?:\(#source-\d+\))?", link, answer)
+    trace.start("context", "Источники агента")
+    trace.finish("context", f"Источников в подборке: {len(sources)}", hits=sources)
+    trace.start("answer", "Ответ")
+    confirmed = next((s for s in trace.steps.values() if s.get("action") == "finish" and s.get("verdict") == "ok"), {})
+    trace.finish("answer", "Проверка пройдена" if confirmed else answer.split("\n", 1)[0],
+                 outcome="verified" if confirmed else "partial")
+    quotes = confirmed.get("checked_quotes", []) if confirmed else [
+        quote for step in trace.steps.values() for quote in step.get("partial_quotes", [])]
+    result = ChatMessage("assistant", answer, sources=sources, trace=list(trace.steps.values()),
+                         citations=quotes, confidence=confirmed.get("confidence", "low"))
+    session.messages.extend((ChatMessage("user", question), result))
+    return result
 
 

@@ -1,0 +1,7 @@
+.search-terms { display: flex; flex-wrap: wrap; gap: .3rem; margin-block: .5rem; }
+.search-terms button { color: inherit; font: inherit; background: transparent; border: 1px solid var(--line); border-radius: 3px; padding: .12rem .36rem; }
+.search-terms button[aria-pressed="true"] { border-color: #b17b39; background: #fff0d8; }
+.retrieval-preview .meaning-match { background: #c4deed; }
+.retrieval-preview mark { color: inherit; background: #ffd38c; }
+.search-ranks { color: var(--muted); margin-block: .25rem; }
+.search-ranks summary { cursor: pointer; }

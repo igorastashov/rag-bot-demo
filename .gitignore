@@ -3,3 +3,9 @@ sample_prj
 models
 local_packages
 .venv
+.env
+__pycache__/
+ui/node_modules/
+ui/dist/
+/Примеры/**/*.pdf
+!/Примеры/СФУ/*.pdf
