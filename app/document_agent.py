@@ -56,6 +56,10 @@ calculate выполняет одну операцию над двумя вел�
 толкований, назови условие или задай уточняющий вопрос. Для вывода о причинах нужны соответствующие доказательства."""
 
 
+class UnverifiedClaim(ValueError):
+    """The reviewer needs different evidence or a different conclusion."""
+
+
 class SearchTrace:
     def __init__(self, trace, prefix, parent):
         self.trace = trace
@@ -191,7 +195,8 @@ def run(sid, question, docs, history, trace, k):
             consecutive_drafts += 1
         if finalizing or (index == 9 and observations):
             available = [Finish]
-        elif consecutive_drafts >= 2:
+        elif consecutive_drafts >= 2 and (observations[-1].get("needs_evidence") or
+                                           observations[-1]["error"] == observations[-2]["error"]):
             available.remove(Finish)
         elif steps_without_progress >= 3 and sources and not consecutive_drafts:
             available = [Finish]
@@ -489,7 +494,7 @@ def run(sid, question, docs, history, trace, k):
                     {"role": "user", "content": json.dumps(checks, ensure_ascii=False)}], Verdict, max_tokens=700,
                     **verification_options)
                 if verdict.decision == "feedback":
-                    raise ValueError(verdict.finding)
+                    raise UnverifiedClaim(verdict.finding)
                 answer = action.answer
                 for src in sources:
                     src.pop("anchors", None)
@@ -524,7 +529,8 @@ def run(sid, question, docs, history, trace, k):
                 trace.finish(key, str(exc), outcome="error", python_phase="error")
             else:
                 trace.finish(key, str(exc), outcome="error")
-            observations.append({"tool": action.tool_name, "arguments": action.model_dump(), "error": str(exc)})
+            observations.append({"tool": action.tool_name, "arguments": action.model_dump(), "error": str(exc),
+                                 "needs_evidence": isinstance(exc,UnverifiedClaim)})
         except Exception:
             steps_without_progress += 1
             logger.warning("Document tool failed: %s", action.tool_name, exc_info=True)
