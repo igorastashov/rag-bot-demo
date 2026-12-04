@@ -238,7 +238,7 @@ def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_ex
         ids = match(needle)
         if exact_only and not _continuous(ids, words):
             ids = []
-            if not graph_excerpt and (" | " in a or "\n" in a or any(ch.isdigit() for ch in a)):
+            if not graph_excerpt and len(needle)>=2:
                 try:
                     cells = _quoted_cells(a,_printed_tables(sid,doc,page),words)
                 except (FileNotFoundError,IndexError):

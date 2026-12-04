@@ -16,6 +16,10 @@ def check():
         cells = page_marks._quoted_cells(quote,[table],words)
         assert len(cells)==sum(len(row) for row in table[:2]) and cells==page_marks._quoted_cells(quote.replace(" | "," "),[table],words)
         assert not page_marks._quoted_cells(quote,[table,table],words)
+        header=quote.splitlines()[0].replace(" | "," ")
+        with patch.object(page_marks,"page_words",return_value=words):
+            marks=page_marks.locate("qa","columns",5,[header],"","full",exact_only=True)["marks"]
+        assert [m["text"] for m in marks]==[" ".join(tokens) for tokens,_ in table[0]]
     with patch.object(cc,"original",return_value=(fixture,True)):
         def compare(page,a,b):
             return cc.compare("test","survey",page,a,b)[2]
