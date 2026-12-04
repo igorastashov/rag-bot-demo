@@ -241,7 +241,7 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText,
       return boxes.length ? [{text:m.text, boxes}] : [];
     })) : [];
     // The "|" delimiters join independently grounded cells, not literal words on the page.
-    const anchors = new Set(refs.flatMap(s => (s.anchors || []).filter(a=>!(s.kind==='page' && s.table && a.includes(' | ')))));
+    const anchors = new Set(refs.flatMap(s => (s.anchors || []).filter(a=>!(s.evidence_marks?.length && a.includes(' | ')))));
     const quoteSpans = [];
     for (const ref of refs) {
       const body = Array.from(ref.text || '');

@@ -11,6 +11,7 @@ import subprocess
 import unicodedata
 
 import pypdfium2 as pdfium
+import pdfplumber
 from PIL import Image
 
 from .page_evidence import original, render, BOX
@@ -130,6 +131,64 @@ def page_words(sid, doc, page):
     return words
 
 
+@lru_cache(maxsize=32)
+def _printed_tables(sid, doc, number):
+    from .column_comparison import _viewport
+    path, is_pdf = original(sid, doc, number)
+    if not is_pdf:
+        return []
+    with pdfplumber.open(path,pages=[number]) as file:
+        page = file.pages[0]
+        left,top,right,bottom = _viewport(page)
+        width,height = right-left,bottom-top
+        area = page.within_bbox((left,top,right,bottom),strict=False)
+        if len(area.edges) > 4000 or len(area.chars) > 30000:
+            return []
+        tables = []
+        for table in area.find_tables()[:5]:
+            if len(table.rows)>200 or len(table.columns)>32:
+                continue
+            rows = []
+            for row, values in zip(table.rows,table.extract()):
+                cells = []
+                for box,value in zip(row.cells,values):
+                    if box and value:
+                        x0,y0,x1,y1 = box
+                        cells.append((literal_tokens(value),((x0-left)/width,(y0-top)/height,(x1-left)/width,(y1-top)/height)))
+                rows.append(cells)
+            tables.append(rows)
+        return tables
+
+
+def _quoted_cells(anchor, tables, words):
+    # Require the full row(s) in one unique grid. Preserve units, signs and missing-value symbols.
+    lines = [line.strip() for line in anchor.splitlines() if line.strip()]
+    expected = [[literal_tokens(cell) for cell in line.split(" | ") if cell.strip()] for line in lines]
+    matches = []
+    for rows in tables:
+        for i in range(len(rows)-len(lines)+1):
+            block = rows[i:i+len(lines)]
+            for parts,row in zip(expected,block):
+                actual = [tokens for tokens,_ in row]
+                if len(actual)<2 or not parts:
+                    break
+                expected_cells = actual if len(parts)>1 else [[t for cell in actual for t in cell]]
+                if parts!=expected_cells:
+                    break
+            else:
+                matches.append(block)
+    if len(matches)!=1:
+        return []
+    marked = []
+    for row in matches[0]:
+        for tokens,(x0,y0,x1,y1) in row:
+            ids = [i for i,w in enumerate(words) if x0<=(w[1]+w[3])/2<x1 and y0<=(w[2]+w[4])/2<y1]
+            if [t for i in ids for t in literal_tokens(words[i][0])]!=tokens:
+                return []
+            marked.append(ids)
+    return marked
+
+
 def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_excerpt=False, quote_spans=()):
     x0, y0, x1, y1 = BOX[region]
     words = [w for w in page_words(sid, doc, page) if x0 <= (w[1]+w[3])/2 <= x1 and y0 <= (w[2]+w[4])/2 <= y1]
@@ -179,6 +238,15 @@ def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_ex
         ids = match(needle)
         if exact_only and not _continuous(ids, words):
             ids = []
+            if not graph_excerpt and (" | " in a or "\n" in a or any(ch.isdigit() for ch in a)):
+                try:
+                    cells = _quoted_cells(a,_printed_tables(sid,doc,page),words)
+                except (FileNotFoundError,IndexError):
+                    cells = []
+                if cells:
+                    for cell in cells:
+                        add(cell)
+                    continue
             # In a multi-column PDF the other column can interrupt two consecutive
             # lines. Require every line in the citation and verify its physical continuity.
             lines = [match(literal_tokens(line)) for line in a.splitlines() if line.strip()]

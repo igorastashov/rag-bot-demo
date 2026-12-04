@@ -135,6 +135,10 @@ class Verdict(Schema):
     finding: str = Field(min_length=1, description="Brief reason. Put the specific issue and needed correction first.")
 
 
+class ArithmeticVerdict(Verdict):
+    reports_calculated_value: bool = Field(description="True when the answer gives a numerical result derived from operands. A quoted measurement alone, or a statement that the available measurements cannot determine a result, is false.")
+
+
 class QuestionScope(Schema):
     is_follow_up: bool = Field(description="True only if the latest message depends on a subject or condition in the dialogue.")
     question: str = Field(min_length=1, max_length=1200, description="Standalone user question. Preserve the referenced subject and all unchanged conditions.")

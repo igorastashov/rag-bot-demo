@@ -8,7 +8,7 @@ from httpx import TransportError
 from openai import APIConnectionError, InternalServerError
 from pydantic import ValidationError
 
-from .agent_tools import Calculate, CompareColumns, ComparisonSelection, Finish, MissingOperand, ReadPage, Search, PythonAnalysis, QuestionScope, Verdict, calculate, choice_schema, operand_sources
+from .agent_tools import ArithmeticVerdict, Calculate, CompareColumns, ComparisonSelection, Finish, MissingOperand, ReadPage, Search, PythonAnalysis, QuestionScope, Verdict, calculate, choice_schema, operand_sources
 from .column_comparison import compare
 from .comparison_answer import ComparisonAnswers
 from . import analysis_client
@@ -445,9 +445,8 @@ def run(sid, question, docs, history, trace, k):
                 for page_num, number in page_links:
                     if sources[int(number)-1].get("page") != int(page_num):
                         raise ValueError("Номер страницы PDF у ссылки расходится с реестром. Исправьте ссылку.")
-                drawing_conclusion = bool(re.search(r"\d", re.sub(r"\[\d+\]", "", action.answer)))
-                if "computation" in requirements and not calculations and not analyses and not comparisons.rows and drawing_conclusion and not limited:
-                    raise ValueError("Подтвердите вычисление калькулятором или числовым анализом в Python")
+                review_type = ArithmeticVerdict if ("computation" in requirements and not calculations
+                                                    and not analyses and not comparisons.rows) else Verdict
                 if "plot" in requirements and not any(a.get("png") for a in analyses) and not limited:
                     raise ValueError("Запрошен график. Постройте его в Python или явно укажите, почему он недоступен.")
                 if not citations and (action.confidence != "low" or not limited):
@@ -491,10 +490,12 @@ def run(sid, question, docs, history, trace, k):
                     "согласуется с числами, а выводы об эффективности или причинах следуют из измеренных показателей. "
                     "Верни ok для подтверждённого ответа или обоснованного указания на недостающие данные. Иначе верни "
                     "feedback с конкретным несоответствием. В finding одна короткая фраза о главной проверке, без перечисления всех строк."},
-                    {"role": "user", "content": json.dumps(checks, ensure_ascii=False)}], Verdict, max_tokens=700,
+                    {"role": "user", "content": json.dumps(checks, ensure_ascii=False)}], review_type, max_tokens=700,
                     **verification_options)
                 if verdict.decision == "feedback":
                     raise UnverifiedClaim(verdict.finding)
+                if isinstance(verdict,ArithmeticVerdict) and verdict.reports_calculated_value:
+                    raise UnverifiedClaim("Подтвердите вычисленный результат калькулятором или анализом в Python. Если операнда в документе нет, укажите известные измерения и какое значение отсутствует.")
                 answer = action.answer
                 for src in sources:
                     src.pop("anchors", None)

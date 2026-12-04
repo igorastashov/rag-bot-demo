@@ -4,10 +4,18 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import column_comparison as cc
+from app import page_marks
 
 
 def check():
     fixture = Path(__file__).with_name("fixtures") / "column-comparison.pdf"
+    with patch.object(page_marks,"original",return_value=(fixture,True)):
+        table, = page_marks._printed_tables("qa","columns",5)
+        quote = "\n".join(" | ".join(" ".join(cell) for cell,_ in row) for row in table[:2])
+        words,_ = page_marks._native_words(fixture,5)
+        cells = page_marks._quoted_cells(quote,[table],words)
+        assert len(cells)==sum(len(row) for row in table[:2]) and cells==page_marks._quoted_cells(quote.replace(" | "," "),[table],words)
+        assert not page_marks._quoted_cells(quote,[table,table],words)
     with patch.object(cc,"original",return_value=(fixture,True)):
         def compare(page,a,b):
             return cc.compare("test","survey",page,a,b)[2]

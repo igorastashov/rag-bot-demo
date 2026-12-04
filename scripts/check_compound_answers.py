@@ -107,6 +107,8 @@ def ask(client, url, name, directory):
             s=event.get("step",{})
             if s.get("status")=="done" and s.get("action"):
                 print(name,round(time.monotonic()-start,1),s["action"],s.get("outcome"),flush=True)
+                if s.get("outcome")=="error":
+                    print(s.get("detail",""),flush=True)
             if "answer" in event: answer=event["answer"]
     if not answer: raise RuntimeError("Поток не вернул ответ")
     seconds=round(time.monotonic()-start,1)

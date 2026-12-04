@@ -10,7 +10,7 @@ from httpx import ConnectError, ReadTimeout
 from pydantic import ValidationError
 
 from app import document_agent, passages
-from app.agent_tools import Finish, MissingOperand, Operand, Search, Verdict, _operand, choice_schema
+from app.agent_tools import ArithmeticVerdict, Finish, MissingOperand, Operand, Search, Verdict, _operand, choice_schema
 from app.retrieval import Trace
 
 
@@ -349,7 +349,32 @@ def check_uncited_limit():
     print("Limitation without a fabricated quote verified against retrieved evidence")
 
 
+def check_unmeasured_operand():
+    doc = SimpleNamespace(id="trial",name="Journal.txt",pages=None)
+    body = "Before: 12. After: not collected."
+    hit = (dict(document_id=doc.id,name=doc.name,page=None,chunk_index=0),body)
+    drafts = iter(["The change was 12 [1].","Before: 12. After was not collected, so the change is unknown [1]."])
+    def decide(messages,schema,**kwargs):
+        if schema is ArithmeticVerdict:
+            answer=json.loads(messages[-1]["content"])["ответ"]
+            return schema(decision="ok",finding="Compared with the journal.",reports_calculated_value="change was" in answer)
+        if trace.steps.get("tool-1"):
+            tool="finish"
+            args=dict(answer=next(drafts),citations=[dict(source=1,doc_id="D1",quote=body)],facts=[],confidence="high")
+        else:
+            tool,args="search",dict(query="observations")
+        return schema.model_validate(dict(goal="Compare measurements",review="ok",change="continue",finding="",
+            requirements=["computation"],remaining=[dict(task="Compare measurements",tool=tool)],
+            function=dict(tool_name_discriminator=tool,**args)))
+    trace=Trace(lambda _:None)
+    with patch.object(document_agent,"structured",decide),patch.object(document_agent,"retrieve",return_value=[hit]):
+        answer,_=document_agent.run("test","What were the readings and their difference?",[doc],[],trace,5)
+    assert trace.steps["tool-2"]["outcome"]=="error" and trace.steps["tool-3"]["verdict"]=="ok"
+    assert "unknown" in answer and "[1]" in answer
+
+
 if __name__ == "__main__":
+    check_unmeasured_operand()
     check()
     check_plan_scope()
     check_plan_scope(compact=True)
