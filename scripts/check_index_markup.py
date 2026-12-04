@@ -1,0 +1,67 @@
+"""Check sentence boundaries, overlap and mapping stored ranges to actual page words."""
+from unittest.mock import patch
+
+from app import index_marks, page_marks
+from app.pdf_ingestion import chunk_spans, legacy_chunk_spans
+
+
+def check():
+    sample = "  Компания А. Б. Смирнова открыла филиал в г. Томске. Здесь работают 32 инженера. "
+    text = sample * 100 + "\n\n" + "я" * 2200
+    for body in (text, "   ", "🙂 Так. " * 2000, "a\n" * 3000):
+        spans = list(chunk_spans(body))
+        seen = set()
+        for i,(a,b) in enumerate(spans):
+            assert 0 <= a < b <= len(body) and b-a <= 2000
+            assert i == 0 or (b>spans[i-1][1] and a>spans[i-1][0] and spans[i-1][1]-a<=200)
+            seen.update(range(a,b))
+        assert all(c.isspace() or i in seen for i,c in enumerate(body))
+    sentences = sample * 100
+    spans = list(chunk_spans(sentences))
+    assert all(sentences[b-1] == '.' for _,b in spans)
+    assert any(right[0] < left[1] for left,right in zip(spans,spans[1:]))
+    assert spans != list(legacy_chunk_spans(sentences))
+    table = "Таблица 2\nРазмер\tМасса\n"
+    table += "\n".join(f"Строка {i}\t{i*2}\t{i*3}" for i in range(20))+"\nПримечание: серия 2."
+    source = ("Введение. " * 185) + "\n\n" + table + "\n\n" + sample*22
+    assert any(table in source[a:b] for a,b in chunk_spans(source))
+    csv = "\n".join("Данные;2024;"+str(i) for i in range(410))
+    assert all(not a or csv[a-1]=='\n' for a,b in chunk_spans(csv,tabular=True))
+    assert all(b==len(csv) or csv[b]=='\n' for a,b in chunk_spans(csv,tabular=True))
+
+    text = "Клапан закрыт. Этап проверки. Клапан открыт."
+    left, right = text.index("Этап"), text.index(" Клапан открыт")
+    doc = {"text":text,"chunks":[{"seq":0,"page":1,"start":0,"stop":right},
+                                 {"seq":1,"page":1,"start":left,"stop":len(text)}]}
+    words = [(w, i*.1,0,(i+1)*.1,.1) for i,w in enumerate(text.split())]
+    with patch.object(index_marks.passages,"read_document",return_value=doc), patch.object(index_marks,"page_words",return_value=words):
+        marks = index_marks.page_index("s","d",1)
+        assert marks["mapped"] == marks["total"] == 6
+        assert any(g["chunks"] == (0,1) and g["layer"]=="index" for g in marks["marks"])
+        wanted = text.rindex("Клапан")
+        search = index_marks.page_index("s","d",1,1,["bm25","vector"],[(wanted,wanted+6)],[(left,len(text))],True)
+        yellow = [box for g in search["marks"] if g["layer"]=="bm25" for box in g["boxes"]]
+        assert len(yellow)==1 and yellow[0][0]==.4
+    assert index_marks._align(["предел","предел"],["предел","предел","предел"]) == {}
+    mismatched = {"text":"PNK-74 - 68 EUR","chunks":[{"seq":0,"page":1,"start":0,"stop":15}]}
+    physical = [(w,i*.08,.1,(i+1)*.08,.12) for i,w in enumerate(["PNK/74","+","68","EUR"])]
+    with patch.object(index_marks.passages,"read_document",return_value=mismatched), patch.object(index_marks,"page_words",return_value=physical):
+        result = index_marks.page_index("s","d",1,0,["bm25"],[(0,6),(7,15)],[],True)
+        assert result["total"] and not result["marks"]
+        raw = index_marks.page_index("s","d",1)
+        assert raw["mapped"] == 1  # EUR matches; both the code and the signed number differ.
+    words = [("+68",.10,.18,.14,.20), ("EUR",.15,.18,.19,.20),
+             ("PNK/74",.20,.18,.28,.20), ("Дальняя",.10,.64,.16,.66), ("строка.",.17,.64,.24,.66)]
+    with patch.object(page_marks,"page_words",return_value=words):
+        def marked(quote):
+            return page_marks.locate("s","d",1,[quote],"","full",exact_only=True)["marks"]
+        assert marked("+68 EUR") and marked("PNK/74")
+        for quote in ("-68 EUR", "68 EUR","PNK-74","PNK/74\nДальняя строка.","PNK/74 Дальняя строка."):
+            assert not marked(quote),quote
+        words[3:] = [("Следующая",.10,.205,.18,.225),("строка.",.19,.205,.25,.225)]
+        assert marked("PNK/74\nСледующая строка.")
+    print("Sentence and table boundaries, complete source coverage, overlap and separate search marks verified.")
+
+
+if __name__ == "__main__":
+    check()

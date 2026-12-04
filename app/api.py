@@ -135,9 +135,29 @@ def upload_document(sid: str = Depends(owned_session), file: UploadFile | None =
 
 class MarkRequest(BaseModel):
     exact_only: bool = False
+    graph_span: tuple[int,int] | None = None
     anchors: list[str] = Field(default_factory=list, max_length=60)
     fallback: str = Field(default="", max_length=14000)
     region: Region = "full"
+
+
+class IndexMarksRequest(BaseModel):
+    search: bool = False
+    chunk_index: int | None = Field(default=None, ge=0)
+    channels: list[str] = Field(default_factory=list, max_length=2)
+    matches: list[tuple[int,int]] = Field(default_factory=list, max_length=4000)
+    spans: list[tuple[int,int]] = Field(default_factory=list, max_length=1000)
+
+
+@app.post("/api/sessions/{session_id}/documents/{document_id}/pages/{page}/index-marks")
+def document_index_marks(document_id: str, page: int, body: IndexMarksRequest, sid: str = Depends(owned_session)):
+    if not re.fullmatch(r"[a-f0-9]{64}", document_id) or page < 1:
+        raise HTTPException(404, "Документ не найден.")
+    from .index_marks import page_index
+    try:
+        return page_index(sid, document_id, page, body.chunk_index, body.channels, body.matches, body.spans, body.search)
+    except (FileNotFoundError, ValueError, IndexError):
+        raise HTTPException(404, "Страница не найдена.")
 
 
 @app.post("/api/sessions/{session_id}/documents/{document_id}/office-preview")
@@ -155,8 +175,14 @@ def page_marks(document_id: str, page: int, body: MarkRequest, sid: str = Depend
     if not re.fullmatch(r"[a-f0-9]{64}", document_id):
         raise HTTPException(404, "Документ не найден.")
     try:
-        limit = 900 if body.exact_only else 400
-        return locate(sid, document_id, page, [s[:limit] for s in body.anchors], body.fallback, body.region, body.exact_only)
+        anchors = [s for s in body.anchors if len(s)<=4000] if body.exact_only else [s[:400] for s in body.anchors]
+        graph_excerpt = False
+        if body.exact_only and body.graph_span and len(anchors)==1:
+            a,b = body.graph_span
+            data = passages.read_document(sid, document_id)
+            pages = {r["page"] for r in data["chunks"] if 0 <= r["start"] < b and r["stop"] > a}
+            graph_excerpt = pages == {page} and 0 <= a < b <= len(data["text"]) and data["text"][a:b] == anchors[0]
+        return locate(sid, document_id, page, anchors, body.fallback, body.region, body.exact_only, graph_excerpt)
     except (FileNotFoundError, ValueError, IndexError):
         raise HTTPException(404, "Страница не найдена.")
 

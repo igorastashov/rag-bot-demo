@@ -40,12 +40,13 @@ class NumericExpressions(ast.NodeTransformer):
         return node
 
 
-def evaluate(code, values):
+def evaluate(code, values, cells=None):
     tree = ast.parse(code)
     if not tree.body or len(tree.body) > 10 or len(list(ast.walk(tree))) > 140:
         raise ValueError("Нужна короткая программа с результатом в result")
     if isinstance(tree.body[-1], ast.Expr):
-        tree.body[-1] = ast.Assign([ast.Name("result", ast.Store())], tree.body[-1].value)
+        expression = tree.body[-1]
+        tree.body[-1] = ast.copy_location(ast.Assign([ast.Name("result", ast.Store())], expression.value), expression)
     for n in ast.walk(tree):
         if not isinstance(n, ALLOWED):
             raise ValueError("Этот синтаксис недоступен в числовой песочнице")
@@ -77,9 +78,20 @@ def evaluate(code, values):
     if "result" not in dependent:
         raise ValueError("Результат должен зависеть от входных значений")
     scope = {"__builtins__": {}, **FUNCTIONS, "values": tuple(values), "decimal_literal": Decimal, "checked_op": arithmetic}
-    exec(compile(ast.fix_missing_locations(NumericExpressions().visit(tree)), "<analysis>", "exec"), scope)
-    result = scope.get("result")
-    items = result if isinstance(result, (list, tuple)) else [result]
+    for stmt in ast.fix_missing_locations(NumericExpressions().visit(tree)).body:
+        exec(compile(ast.Module([stmt], []), "<analysis>", "exec"), scope)
+        name = stmt.targets[0].id
+        if cells is not None:
+            try:
+                values_at_line = _numbers(scope[name])
+            except ValueError:
+                continue
+            cells.append({"line": stmt.lineno, "name": name, "values": values_at_line})
+    return _numbers(scope["result"])
+
+
+def _numbers(value):
+    items = value if isinstance(value, (list, tuple)) else [value]
     if not 1 <= len(items) <= 32:
         raise ValueError("Результат должен содержать от 1 до 32 значений")
     nums = []
@@ -125,8 +137,9 @@ def main(req):
     values = [Decimal(x) for x in req["values"]]
     if not 1 <= len(values) <= 32 or len(req["code"]) > 1400:
         raise ValueError("Превышен размер набора")
-    result = evaluate(req["code"], values)
-    reply = {"values": result}
+    cells = []
+    result = evaluate(req["code"], values, cells)
+    reply = {"values": result, "cells": cells}
     if req["chart"] != "none":
         reply["png"] = draw(req["chart"], req["labels"], result, req["title"], req["unit"])
     return reply

@@ -89,7 +89,7 @@ def check():
     with patch.object(page_marks, "page_words", return_value=words):
         result = page_marks.locate("s","fixture",2,["Совет директоров\nутвердил программу развития"],
                                    "", "full", exact_only=True)
-    assert [m["text"] for m in result["marks"]] == ["утвердил программу развития"]
+    assert not result["marks"]  # A unique second line cannot validate an ambiguous complete citation.
     print("Large document covered, exact page anchors and retry from checkpoints verified.")
 
 

@@ -40,6 +40,7 @@ function jobLabel(job) {
     case 'reading': return 'Читаем документ…';
     case 'pages': return 'Прочитано страниц: ' + job.done + ' из ' + job.total;
     case 'index': return job.done ? 'В индексе: ' + job.done + ' из ' + job.total + ' фрагментов' : 'Готовим первый фрагмент…';
+    case 'words': return 'Индексируем слова и цитаты…';
     case 'graph_blocks': return 'Связи · проверено блоков: ' + job.done + ' из ' + job.total;
     case 'entities': return job.total ? 'Извлекаем связи · документ ' + (job.done + 1) + ' из ' + job.total : 'Извлекаем связи…';
     case 'layout': return 'Собираем граф…';
@@ -135,10 +136,16 @@ function App({ initial, newChat }) {
   const [steps, setSteps] = useState([]);
   const [reader, setReader] = useState(null);
   function read(source, context = [], answerText = '') {
-    const transmitted = source.document_id && context.find(s =>
-        s.document_id === source.document_id && (s.number && s.number === source.number ||
-          s.chunk_index != null && s.chunk_index === source.chunk_index));
-      setReader({ source: transmitted || source, context, answerText });
+    // A search card opens the exact candidate, even when a different excerpt
+    // from that page later entered the answer's context.
+    let transmitted;
+    if (source.view !== 'search' && source.document_id && context.length) {
+      const sameDoc = context.filter(s => s.document_id === source.document_id);
+      transmitted = sameDoc.find(s => s === source || (source.number != null && s.number === source.number))
+        || sameDoc.find(s => source.chunk_index != null && s.chunk_index === source.chunk_index);
+    }
+    const chosen = source.view === 'search' || !context.length ? source : {...(transmitted || source), view:'answer'};
+    setReader({source:chosen, context, answerText});
   }
   const [pendingQuestion, setPendingQuestion] = useState('');
   const [resetting, setResetting] = useState(false);

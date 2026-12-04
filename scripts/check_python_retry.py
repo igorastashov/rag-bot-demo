@@ -60,6 +60,8 @@ def check(live_repair=False):
     repaired = next(s for s in t.steps.values() if s.get("retry_of")=="tool-2" and s.get("analysis"))
     assert [e["python_phase"] for e in events if e["id"]==repaired["id"]] == ["inputs","running","done"]
     assert list(map(Decimal,repaired["analysis"]["values"])) == [15]
+    assert repaired["analysis"]["cells"][-1]["name"] == "result"
+    assert repaired["analysis"]["cells"][-1]["values"] == repaired["analysis"]["values"]
     print("Live model repair" if live_repair else "Fixed planner replay", repaired["code"], answer, flush=True)
 
 if __name__ == "__main__":

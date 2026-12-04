@@ -66,6 +66,28 @@ def _ocr_image(image: bytes) -> str:
     return result.stdout.decode("utf-8")
 
 
+def scan_with_caption(text, width, height, images):
+    """A scanned sheet can have a selectable page number or a short caption."""
+    return len(text.split()) <= 40 and any(
+        (right - left) * (top - bottom) >= 0.4 * width * height
+        for left, bottom, right, top in images
+    )
+
+
+def _page_ocr(native, image):
+    try:
+        recognized = _ocr_image(image)
+    except DocumentError:
+        if native:
+            return native
+        raise
+    if not native:
+        return recognized
+    native_lines = {" ".join(line.casefold().split()) for line in native.splitlines()}
+    extra = [line for line in recognized.splitlines() if " ".join(line.casefold().split()) not in native_lines]
+    return "\n".join([native, *extra])
+
+
 def _read_pdf_page(pdf, index: int) -> tuple[str, bytes | None]:
     with _pdfium_lock:
         page = pdf[index]
@@ -75,7 +97,9 @@ def _read_pdf_page(pdf, index: int) -> tuple[str, bytes | None]:
                 text = text_page.get_text_bounded().strip()
             finally:
                 text_page.close()
-            if text:
+            if text and not scan_with_caption(
+                text, *page.get_size(), (obj.get_bounds() for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]))
+            ):
                 return text, None
 
             scale = min(220 / 72, 2800 / max(page.get_size()))
@@ -84,7 +108,7 @@ def _read_pdf_page(pdf, index: int) -> tuple[str, bytes | None]:
                 image = ImageOps.autocontrast(bitmap.to_pil())
                 data = BytesIO()
                 image.save(data, format="PNG")
-                return "", data.getvalue()
+                return text, data.getvalue()
             finally:
                 bitmap.close()
         finally:
@@ -137,7 +161,7 @@ def _extract_pdf(data: bytes, progress=None) -> ExtractedDocument:
                 parts.append(TextPart(future.result(), page_number))
                 if progress:
                     progress("pages", len(parts), pages)
-            pending.append((index + 1, _ocr_workers.submit(_ocr_image, image)))
+            pending.append((index + 1, _ocr_workers.submit(_page_ocr, text, image)))
             ocr_pages += 1
         for page_number, future in pending:
             parts.append(TextPart(future.result(), page_number))

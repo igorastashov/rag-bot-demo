@@ -11,6 +11,7 @@ import pdfplumber
 from PIL import Image
 
 from .page_evidence import original, render, BOX
+from .document_text import scan_with_caption
 
 
 def tokens(s):
@@ -18,34 +19,73 @@ def tokens(s):
     return re.findall(r"\d+(?:[.,]\d+)?|[^\W\d_]+", text.replace(".", ","))
 
 
+def literal_tokens(text):
+    # Preserve signs, decimal marks, mathematical symbols and code separators.
+    return re.findall(r"\w+|[^\w\s]", unicodedata.normalize("NFC", text))
+
+
+def _continuous(ids, words):
+    for first, second in zip(ids,ids[1:]):
+        if first >= second:
+            return False
+        a,b = words[first],words[second]
+        height = max(a[4]-a[2], b[4]-b[2])
+        unit = max((a[3]-a[1])/max(1,len(a[0])), (b[3]-b[1])/max(1,len(b[0])))
+        ascent = b[2] - a[2]
+        if abs(ascent) <= .5*height:
+            if second != first+1 or b[1] < a[1]-.3*unit or b[1]-a[3] > max(4*unit, 1.6*height):
+                return False
+        elif not 0 < ascent <= 2.3*height:
+            return False
+    return bool(ids)
+
+
+def _join_lines(lines, words):
+    if not lines or not all(lines):
+        return []
+    ids = [i for line in lines for i in line]
+    if not _continuous(ids,words):
+        return []
+    left, right = min(words[i][1] for i in ids), max(words[i][3] for i in ids)
+    skipped = (words[k] for x,y in zip(lines,lines[1:]) for k in range(x[-1]+1,y[0]))
+    return [] if any(left <= (w[1]+w[3])/2 <= right for w in skipped) else ids
+
+
 @lru_cache(maxsize=48)
 def page_words(sid, doc, page):
     path, pdf = original(sid, doc, page)
+    native = []
     if pdf:
         with pdfplumber.open(path, pages=[page]) as file:
             p = file.pages[0]
             words = [(w["text"], w["x0"]/p.width, w["top"]/p.height, w["x1"]/p.width, w["bottom"]/p.height)
                      for w in p.extract_words() if w["text"].strip()]
             if words:
-                return words
+                if not scan_with_caption(" ".join(w[0] for w in words), p.width, p.height,
+                                         ((im["x0"], im["y0"], im["x1"], im["y1"]) for im in p.images)):
+                    return words
+                native = words
     data = render(sid, doc, page, "full")
     with Image.open(BytesIO(data)) as image:
         width, height = image.size
     output = subprocess.run(["tesseract", "stdin", "stdout", "-l", "rus+eng", "--psm", "3", "tsv"],
                             input=data, capture_output=True, timeout=60, check=True,
                             env={**os.environ, "OMP_THREAD_LIMIT": "1"}).stdout.decode()
-    words = []
+    words = native.copy()
     for row in csv.DictReader(output.splitlines(), delimiter="\t", quoting=csv.QUOTE_NONE):
         if row["level"] == "5" and row.get("text", "").strip():
             x, y, w, h = [int(row[k]) for k in ("left", "top", "width", "height")]
-            words.append((row["text"], x/width, y/height, (x+w)/width, (y+h)/height))
+            cx, cy = (x+w/2)/width, (y+h/2)/height
+            if not any(left <= cx <= right and top <= cy <= bottom for _, left, top, right, bottom in native):
+                words.append((row["text"], x/width, y/height, (x+w)/width, (y+h)/height))
     return words
 
 
-def locate(sid, doc, page, anchors, fallback, region, exact_only=False):
+def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_excerpt=False):
     x0, y0, x1, y1 = BOX[region]
     words = [w for w in page_words(sid, doc, page) if x0 <= (w[1]+w[3])/2 <= x1 and y0 <= (w[2]+w[4])/2 <= y1]
-    sequence = [(t, i) for i, w in enumerate(words) for t in tokens(w[0])]
+    tokenize = literal_tokens if exact_only else tokens
+    sequence = [(t, i) for i, w in enumerate(words) for t in tokenize(w[0])]
     positions = {}
     for i, (t, _) in enumerate(sequence):
         positions.setdefault(t, []).append(i)
@@ -58,6 +98,9 @@ def locate(sid, doc, page, anchors, fallback, region, exact_only=False):
         if len(starts) != 1:
             return []
         i = starts[0]
+        if exact_only and needle[0][0].isdigit() and i and stream[i-1] in {"+","-","−","–","±"}:
+            # An unsigned value must not be presented as an exact citation of its signed counterpart.
+            return []
         return list(dict.fromkeys(k for _, k in sequence[i:i+size]))
     groups, seen = [], set()
     def add(ids):
@@ -70,15 +113,29 @@ def locate(sid, doc, page, anchors, fallback, region, exact_only=False):
                        "boxes": [[round(v, 5) for v in w[1:]] for w in boxes]})
     mode = "quotes"
     for a in anchors:
-        needle = tokens(a)
+        needle = tokenize(a)
         ids = match(needle)
-        if not ids and exact_only:
-            # PDFium extracts one column at a time, while pdfplumber may interleave
-            # columns at a line break. Paint only lines which match uniquely on this page.
-            for line in a.splitlines():
-                part = tokens(line)
-                if len(part) >= 2 and sum(map(len, part)) >= 10:
-                    add(match(part))
+        if exact_only and not _continuous(ids, words):
+            ids = []
+            # In a multi-column PDF the other column can interrupt two consecutive
+            # lines. Require every line in the citation and verify its physical continuity.
+            lines = [match(literal_tokens(line)) for line in a.splitlines() if line.strip()]
+            if len(lines)>1:
+                ids = _join_lines(lines,words)
+                if not ids and graph_excerpt:
+                    # Only the server-verified graph span may display a labelled partial quote.
+                    run = []
+                    for line in lines:
+                        candidate = _join_lines([*run,line],words)
+                        if candidate:
+                            run.append(line)
+                        else:
+                            run = [line] if _continuous(line,words) else []
+                            candidate = line if run else []
+                        if len(candidate) > len(ids):
+                            ids = candidate
+                    if ids:
+                        mode = "graph_excerpt"
         if not ids and not exact_only:
             # A merged cell can span several rows. Locate the exact adjacent
             # cells that are present on a row, without painting the intervening rows.

@@ -2,15 +2,17 @@ import React, { useEffect, useRef, useState } from 'react';
 import { timeline } from './flowTimeline';
 
 const seconds = ms => ms == null ? '' : (ms < 100 ? '< 0,1' : (ms/1000).toLocaleString('ru', {maximumFractionDigits:1})) + ' с';
-const tools = {search:'Поиск',read_page:'Оригинал',calculate:'Калькулятор',python_analysis:'Python',finish:'Проверка ответа'};
-const toolUses = {search:'найти фрагменты',read_page:'прочитать страницу',calculate:'сосчитать по двум значениям',
-  python_analysis:'обработать ряд или построить график',finish:'сверить ответ с источниками'};
+const caption = text => typeof text === 'string' ? text.replaceAll('—', '-') : text;
+const tools = {search:'Поиск',read_page:'Оригинал',calculate:'Калькулятор',python_analysis:'Python',finish:'Подготовка ответа'};
+const toolUses = {search:'найти сведения в документах',read_page:'рассмотреть страницу или её часть',
+  calculate:'выполнить арифметический расчёт',python_analysis:'выполнить код для анализа данных в песочнице',
+  finish:'составить ответ и сверить его с источниками'};
 const pythonPhases = {writing:'Модель пишет код',inputs:'Проверяем числа по источникам',running:'Код передан в песочницу',
   done:'Выполнено в песочнице',error:'Попытка не удалась'};
 
 function TaskList({items}) {
-  return <ol>{items.map((item,i)=><li key={i}>{typeof item === 'string' ? item :
-    <>{item.task} <small className="task-tool">{tools[item.tool]}</small></>}</li>)}</ol>;
+  return <ol>{items.map((item,i)=><li key={i}>{typeof item === 'string' ? caption(item) :
+    <>{caption(item.task)} <small className="task-tool">{tools[item.tool]}</small></>}</li>)}</ol>;
 }
 
 function SearchFlow({steps, renderDetails}) {
@@ -74,41 +76,56 @@ function Elapsed() {
 function RowDetails({ row, steps, renderDetails }) {
   const s = row.step;
   const data = s.queries?.length || s.hits?.length || s.calculation || s.analysis || s.groups?.length;
-  const context = steps.find(item=>item.id==='context');
   const python = row.review?.python_phase==='writing' ? row.review : s;
   const retry = python.retry_of && steps.find(item=>item.id===python.retry_of);
-  const available = s.available || row.review?.available;
+  const firstPlan = row.kind==='plan' && s.id===steps.find(step=>step.id.startsWith('plan-'))?.id;
+  const catalog = s.tool_catalog || Object.keys(toolUses);
+  const inputs = python.analysis?.operands || python.inputs;
+  const finish = row.tool === 'finish';
   const clarified = row.dialogue?.status==='done' && row.dialogue.outcome!=='fallback' &&
     row.dialogue.detail!=='Использованы исходная формулировка и история беседы' &&
     (row.dialogue.follow_up ?? true) && row.dialogue.detail!==s.queries?.[0] && row.dialogue.detail;
   return <div className="flow-panel" role="region" aria-label="Подробности шага" tabIndex={0}>
     <div key={row.key} className="flow-detail-content">
-      <header><strong>{s.title}</strong><small>{seconds(s.ms)}</small></header>
+      <header><strong>{s.title}{row.tool==='calculate' && s.action && <small className="task-tool">Калькулятор</small>}</strong><small>{seconds(s.ms)}</small></header>
       {['superseded','planned'].includes(s.status) ? <>
         <small>{s.status==='superseded' ? 'Шаг не выполнялся' : 'В плане'}</small>
-        <p>{row.task}</p>
+        <p>{caption(row.task)}{tools[row.tool] && <small className="task-tool">{tools[row.tool]}</small>}</p>
       </> : <>
-      {row.task && row.task !== s.detail && <p className="step-task">{row.task}</p>}
+      {row.task && row.task !== s.detail && <p className="step-task">{caption(row.task)}</p>}
       {s.id==='question' ? <><p>{s.queries?.[0]}</p>
         {clarified && <p><small>С учётом беседы</small><br/>{clarified}</p>}</> :
         row.kind==='plan' && s.remaining ?
         <TaskList items={s.remaining}/> :
-        <p>{s.detail || (row.kind==='plan' ? 'Агент выбирает инструменты и порядок работы.' : s.status === 'active' ? 'Выполняется запрос.' : '')}</p>}
+        <p>{finish && s.verdict==='ok' && <strong>Проверено. </strong>}{caption(s.calculation?.expression || s.detail) ||
+          (row.kind==='plan' ? 'Агент выбирает инструменты и порядок работы.' : s.status === 'active' ? 'Выполняется запрос.' : '')}</p>}
+      {finish && s.checked_sources?.length>0 && <small>Источники проверки {s.checked_sources.map(n=>'['+n+']').join(' ')}</small>}
       {s.outcome === 'error' && <small className="correction">Требуется исправление</small>}
-      {row.review?.finding && <p className="flow-review"><strong>{row.review.verdict === 'feedback' ? 'Что исправить' : 'Оценка шага'}</strong> {row.review.finding}</p>}
+      {row.review?.finding && <p className="flow-review"><strong>{row.review.verdict === 'feedback' ? 'Что исправить' : 'Оценка шага'}</strong> {caption(row.review.finding)}</p>}
       {row.review?.status==='active' && !row.review.python_phase && <p>Агент сверяет результат с целью и выбирает следующий шаг.</p>}
       {(python.code || python.analysis?.code) && <section className="python-run" aria-label="Код Python">
         <small>{pythonPhases[python.python_phase] || 'Выполнено в песочнице'}</small>
         <pre><code>{python.code || python.analysis.code}</code></pre>
-        {python.analysis?.values && <p>{python.analysis.values.join(' · ')} {python.analysis.unit}</p>}
+        {python.analysis?.cells?.length>1 && <details><summary>Значения по строкам</summary>
+          <ol>{python.analysis.cells.map((cell,i)=><li key={i} value={cell.line}>
+            <code>{cell.name}</code> = {cell.values.join(' · ')}</li>)}</ol></details>}
+        {inputs?.length>0 && <details><summary>Исходные данные</summary><ol>{inputs.map((op,i)=>
+          <li key={i}>{op.label ? op.label+' - ' : ''}{op.value} <small>{op.ref}</small></li>)}</ol></details>}
+        {python.analysis?.values && <p><strong>Результат</strong> {python.analysis.values.join(' · ')} {python.analysis.unit}</p>}
         {retry && <details><summary>Предыдущая попытка</summary><p>{retry.detail}</p><pre>{retry.code}</pre></details>}
       </section>}
-      {available?.length>0 && <details className="flow-detail"><summary>Доступные инструменты</summary>
-        <ul>{available.map(name=><li key={name}>{tools[name]} — {toolUses[name]}</li>)}</ul></details>}
-      {row.children.length > 0 && <details className="flow-detail"><summary>Этапы поиска</summary>
+      {firstPlan && s.documents && <details className="flow-detail"><summary>На входе</summary>
+        <p>Вопрос{s.dialogue_turns>0 && ' · Учтено предыдущих вопросов: '+s.dialogue_turns}.</p>
+        {s.requested_format && <p>Форма ответа - {s.requested_format}</p>}
+        <ul>{s.documents.map((doc,i)=><li key={i}>{doc.файл}{doc.страниц ? ' · '+doc.страниц+' стр.' : ''}</li>)}</ul>
+      </details>}
+      {firstPlan && <details className="flow-detail"><summary>Инструменты агента</summary>
+        <ul>{catalog.filter(name=>name!=='finish').map(name=><li key={name}>{tools[name]} - {toolUses[name]}</li>)}</ul>
+        <p>{tools.finish} - {toolUses.finish}.</p></details>}
+      {row.children.length > 0 && <details className="flow-detail"><summary>Инструмент поиска</summary>
         <SearchFlow steps={row.children} renderDetails={renderDetails} /></details>}
-      {(data || s.inputs?.length) && s.id!=='question' ? <details className="flow-detail"><summary>{s.analysis || s.inputs?'Исходные данные':s.action==='search'?'Результат поиска':'Данные шага'}</summary>{renderDetails(s)}</details> : null}
-      {['answer','finish'].includes(s.action || s.id) && context && <details className="flow-detail"><summary>{context.title}</summary>{renderDetails(context)}</details>}
+      {data && (row.tool === 'search' || row.tool === 'read_page') ? <details className="flow-detail">
+        <summary>{row.tool==='search'?'Результат поиска':'Прочитанная страница'}</summary>{renderDetails(s)}</details> : null}
       {row.unfinished?.length > 0 && <details className="flow-detail"><summary>Невыполненные пункты</summary><TaskList items={row.unfinished.map(r=>r.task)}/></details>}
       </>}
     </div>
@@ -172,7 +189,8 @@ function FlowRail({rows, running, selected, onSelect}) {
     return <li key={row.key} className={'flow-row '+classes} style={position} data-state={state}>
       <button type="button" aria-pressed={selected?.key===row.key} aria-current={row===running?'step':undefined}
         aria-label={label} aria-description={hint} title={[hint,row.task || label].filter(Boolean).join(' · ')}
-        onClick={()=>onSelect(row.key)}><i className="flow-mark" aria-hidden="true"/><span>{label}</span></button>
+        onClick={()=>onSelect(row.key)}><i className="flow-mark" aria-hidden="true"/><span>{caption(label)}
+          {s.calculation?.expression && <><br/><small>{s.calculation.expression}</small></>}</span></button>
     </li>;
   };
   return <nav className="flow-rail" aria-label="Выполненные шаги"><ol>
@@ -213,7 +231,7 @@ export function FlowView({ steps = [], live, renderDetails }) {
       {live && <Elapsed key={active?.id || status}/>}
     </header>
     {expanded && <>
-      {plans[0]?.goal && <div className="flow-goal"><small>Цель</small><strong>{plans[0].goal}</strong></div>}
+      {plans[0]?.goal && <div className="flow-goal"><small>Цель</small><strong>{caption(plans[0].goal)}</strong></div>}
       {rows.length>0 && <FlowLayout rail={<FlowRail rows={rows} running={running} selected={selected} onSelect={setPinned}/>}>
         {selected && <RowDetails key={selected.key} row={selected} steps={steps} renderDetails={renderDetails}/>}
       </FlowLayout>}

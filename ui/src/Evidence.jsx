@@ -1,30 +1,83 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { PageReading } from './DocumentMarkdown';
 import { FlowView } from './Flow';
+import './searchEvidence.css';
+import { IndexText, IndexKey, PaperLayers, legend } from './IndexMarks';
 
 function sourceLabel(ref) {
   const page = ref.page ? ' · стр. ' + ref.page : '';
+  if (ref.context_kind === 'page_text') return ref.name + page;
   return ref.name + page + (ref.kind === 'page' ? ' · ' + ref.region_label :
     ref.chunk_index != null ? ' · фр. ' + (ref.chunk_index + 1) : '');
 }
 
-function Hits({ hits, onSource }) {
-  return <ol className="hit-list">{hits.map((hit, i) => <li key={i}>
-    <button className="source-link" onClick={() => onSource(hit)}>{sourceLabel(hit)}</button>
-    {hit.score != null && <small className="score">Оценка {Number(hit.score.toPrecision(5)).toLocaleString('ru',{maximumSignificantDigits:5})}</small>}
-    {hit.selected != null && <small>{hit.selected ? 'В контексте' : 'Вне контекста'}</small>}
-    {hit.preview && <p>{hit.preview}</p>}
-  </li>)}</ol>;
+const formatScore = value => Number(value).toLocaleString('ru', {maximumSignificantDigits:4});
+const metricName = metric => ({l2:'Расстояние L2²', cosine:'Косинусное расстояние',
+  ip:'Расстояние по скалярному произведению', bm25:'BM25', rrf:'RRF'})[metric] || metric;
+
+function Excerpt({hit, matches}) {
+  if (!hit.text || !hit.span || hit.context_span) return hit.preview ? <p>{hit.preview}</p> : null;
+  const chars = Array.from(hit.text);
+  const matchesInChunk = matches.filter(m=>hit.span[0]<=m.start && m.stop<=hit.span[1])
+    .sort((a,b)=>a.start-b.start || b.stop-a.stop);
+  const start = matchesInChunk.length ? Math.max(0,matchesInChunk[0].start-hit.span[0]-55) : 0;
+  const stop = Math.min(chars.length,start+230);
+  let cursor = start;
+  const content = [];
+  for (const match of matchesInChunk) {
+    const a=match.start-hit.span[0], b=Math.min(match.stop-hit.span[0],stop);
+    if (a<cursor || a>=stop) continue;
+    content.push(chars.slice(cursor,a).join(''), <mark key={a}>{chars.slice(a,b).join('')}</mark>);
+    cursor = b;
+  }
+  content.push(chars.slice(cursor,stop).join(''));
+  return <p className="retrieval-preview"><span className={hit.search?.channels.includes('vector')?'meaning-match':''}>
+    {start>0?'…':''}{content}{stop<chars.length?'…':''}</span></p>;
+}
+
+function Hits({ hits, onSource, metric, searchView=false, term=null }) {
+  return <ol className="hit-list">{hits.map((hit,i)=>{
+    const origins=hit.search?.origins || [];
+    const matches=(hit.search?.matches || []).filter(m=>!term || m.term===term);
+    const view = searchView ? {...hit, view:'search', ...(term && {search:{...hit.search,matches}})} : hit;
+    return <li key={i} value={hit.rank || i+1}>
+      <button className="source-link" onClick={()=>onSource(view)}>{sourceLabel(hit)}</button>
+      {hit.selected != null && <small>{hit.selected ? 'Отобран' : 'Вне отбора'}</small>}
+      {hit.context_kind==='page_text' && <small>В контексте вся страница · найденных фрагментов: {hit.context_chunks.length}</small>}
+      <Excerpt hit={hit} matches={matches}/>
+      {!!origins.length && <details className="search-ranks"><summary>Позиции в поиске</summary>
+        {origins.map(o=><small key={[o.chunk_index,o.channel,o.query_number].join('-')}>
+          {o.channel==='bm25'?'По словам':('По смыслу · формулировка '+o.query_number)} · место {o.rank}
+          {' · '+metricName(o.metric)+' '+formatScore(o.score)}</small>)}
+        {metric==='rrf' && <small>RRF {formatScore(hit.score)}</small>}
+      </details>}
+      {!origins.length && metric && hit.score!=null && <small>{metricName(metric)} {formatScore(hit.score)}</small>}
+    </li>;
+  })}</ol>;
+}
+
+function LexicalHits({group,onSource}) {
+  const [term,setTerm]=useState(null);
+  const chosen=group.terms.includes(term)?term:null;
+  const hits=chosen?group.hits.filter(h=>h.search?.matched_terms?.includes(chosen) ||
+    h.search?.matches.some(m=>m.term===chosen)):group.hits;
+  return <>
+    <div className="search-terms" role="group" aria-label="Слова поиска">
+      {group.terms.map(t=><button key={t} type="button" aria-pressed={t===chosen}
+        onClick={()=>setTerm(t===chosen?null:t)}>{group.labels?.[t] || t}</button>)}
+    </div>
+    {hits.length ? <Hits hits={hits} onSource={onSource} metric="bm25" searchView term={chosen}/> :
+      <p>{chosen?'В этой выдаче совпадений нет.':'Совпадений нет.'}</p>}
+  </>;
 }
 
 export function Sources({ sources = [], answer = '', onSource }) {
   if (!sources.length) return null;
   const cited = new Set(Array.from(answer.matchAll(/#source-(\d+)/g), m=>Number(m[1])));
-  return <details className="sources"><summary>Фрагменты поиска</summary>
-    <p>В порядке получения агентом. Номера совпадают со ссылками в ответе.</p>
-    <ol>{sources.map((s,i)=><li key={i}><button className="source-link" onClick={()=>onSource(s)}>{sourceLabel(s)}</button>
-      {cited.has(i+1) && <small className="source-used">Есть ссылка в ответе</small>}</li>)}</ol>
+  return <details className="sources"><summary>{cited.size?'Источники ответа':'Фрагменты поиска'}</summary>
+    <ol>{sources.map((s,i)=>(!cited.size || cited.has(i+1)) && <li key={i} value={i+1}>
+      <button className="source-link" onClick={()=>onSource(s)}>{sourceLabel(s)}</button></li>)}</ol>
   </details>;
 }
 
@@ -34,12 +87,14 @@ export function TraceView({ steps = [], live = false, onSource }) {
       <ol className="search-queries">{step.queries.map((q,i)=><li key={i}>{q}</li>)}</ol> :
       step.queries?.map((q,i)=><div className="step-reading" key={i}><PageReading text={q} /></div>)}
     {(step.calculation?.operands || step.analysis?.operands || step.inputs)?.map((op,i)=><p key={i}>{op.label || op.ref} · {op.quote}</p>)}
-    {step.metric==='bm25' && step.groups?.length>0 && <p>Ищем фрагменты хотя бы с одним словом из формулировки.</p>}
-    {step.groups?.map((g,i)=><details key={i} className="hit-group">
+    {step.metric==='bm25' && step.groups?.length===1 && !step.groups[0].query ?
+      <LexicalHits key={step.id} group={step.groups[0]} onSource={onSource}/> :
+      step.groups?.map((g,i)=><details key={i} className="hit-group">
       <summary>{i+1}. {g.terms ? (g.terms.join(' · ') || 'Нет поисковых слов') : g.query} <small>Фрагментов: {g.hits.length}</small></summary>
-      {g.hits.length>0 && <Hits hits={g.hits} onSource={onSource}/>}
+      {g.hits.length>0 && <Hits hits={g.hits} onSource={onSource} metric={step.metric} searchView/>}
     </details>)}
-    {step.hits && <Hits hits={step.hits} onSource={onSource} />}
+    {step.hits && <Hits hits={step.hits} onSource={onSource} metric={step.metric}
+      searchView={step.action==='search' || /(?:^|-)(fusion|rerank)$/.test(step.id)}/>}
   </>} />;
 }
 
@@ -58,29 +113,47 @@ function TextWithMarks({ data, source, context, activeRef, uniqueDocument }) {
   const exact = source.kind === 'graph' && source.span && slice(...source.span) === source.anchors?.[0];
   const quotes = exact ? [source.span] : [];
   for (const ref of new Set([source, ...context.filter(s => s.document_id === source.document_id)])) {
-    const chunk = spanOf(ref);
-    if (!chunk || (ref.text && slice(chunk.start, chunk.stop) !== ref.text)) continue;
-    for (const [a,b] of ref.quotes || []) quotes.push([chunk.start + a, chunk.start + b]);
+    let chunk = spanOf(ref);
+    const storedText = chunk && (!ref.text || slice(chunk.start,chunk.stop)===ref.text);
+    if (!storedText) {
+      if (ref.kind!=='page' || !ref.page) continue;
+      const rows = data.chunks.filter(c=>c.page===ref.page && c.start>=0 && c.stop>c.start);
+      if (!rows.length) continue;
+      chunk = {start:Math.min(...rows.map(c=>c.start)),stop:Math.max(...rows.map(c=>c.stop))};
+    }
+    const body = slice(chunk.start,chunk.stop);
+    if (storedText) for (const [a,b] of ref.quotes || []) {
+      if (0<=a && a<b && b<=chunk.stop-chunk.start) quotes.push([chunk.start+a,chunk.start+b]);
+    }
     for (const needle of ref.anchors || []) {
-      const offset = ref.text?.indexOf(needle);
-      if (offset >= 0 && ref.text.indexOf(needle, offset+1) < 0) {
-        const a = chunk.start + Array.from(ref.text.slice(0, offset)).length;
-        quotes.push([a, a + Array.from(needle).length]);
-      }
+      if (!needle) continue;
+      const offset = body.indexOf(needle);
+      if (offset<0 || body.indexOf(needle,offset+1)>=0) continue;
+      const before = body.slice(0,offset), after = body.slice(offset+needle.length);
+      if (/^\d/u.test(needle) && /[+−–±-][ \t]*$/u.test(before)) continue;
+      if (/^[\p{L}\p{N}_]/u.test(needle) && /[\p{L}\p{N}_]$/u.test(before)) continue;
+      if (/[\p{L}\p{N}_]$/u.test(needle) && /^[\p{L}\p{N}_]/u.test(after)) continue;
+      const a = chunk.start + Array.from(before).length;
+      quotes.push([a, a + Array.from(needle).length]);
     }
   }
-  const selectedQuote = quotes.find(([a]) => active && active.start <= a && a < active.stop);
-  const spans = source.kind !== 'graph' && active && !selectedQuote ? [active] : [];
+  const selectedQuote = quotes.find(([a]) => active && active.start <= a && a < active.stop) ||
+    quotes.find(([a])=>samePage.some(c=>c.start<=a && a<c.stop));
+  const spans = source.kind !== 'graph' && source.view !== 'answer' && active && !selectedQuote ? [active] : [];
   const target = (exact ? source.span[0] : undefined) ?? selectedQuote?.[0] ?? active?.start ?? page?.start ?? quotes[0]?.[0] ?? 0;
-  const pageEnd = legacy && page && source.page != null ? Math.max(...samePage.map(c => c.stop)) : target;
+  const pageEnd = legacy && source.view !== 'answer' && page && source.page != null ? Math.max(...samePage.map(c => c.stop)) : target;
   const bounds = [...new Set([0, chars.length, target, pageEnd, ...quotes.flat(), ...spans.flatMap(c => [c.start, c.stop])])].sort((a,b) => a-b);
-  return <div className="reader-body">{source.text && !active && <blockquote>В контекст передано: {source.text}</blockquote>}{bounds.slice(0,-1).map((a,i) => {
+  const located = quotes.length ? 'Жёлтым выделены совпавшие цитаты и значения.' :
+    source.view==='answer' || source.kind==='graph' ? 'Точную цитату в извлечённом тексте сопоставить не удалось.' :
+    'Жёлтым выделен открытый фрагмент источника.';
+  return <><p className="reader-location">{source.page ? 'Стр. ' + source.page + ' · ' : ''}{located}</p>
+    <div className="reader-body">{source.text && !active && <blockquote>В контекст передано: {source.text}</blockquote>}{bounds.slice(0,-1).map((a,i) => {
     const text = slice(a, bounds[i+1]);
     const marked = spans.some(c => c.start <= a && a < c.stop) || quotes.some(([x,y]) => x <= a && a < y) || (legacy && target <= a && a < pageEnd);
     const attrs = { ref: a === target ? activeRef : undefined };
     return marked ? <mark key={a} {...attrs} className="current">{text}</mark>
       : <span key={a} {...attrs}>{text}</span>;
-  })}</div>;
+  })}</div></>;
 }
 
 function ZoomIcon({ plus }) {
@@ -89,9 +162,10 @@ function ZoomIcon({ plus }) {
   </svg>;
 }
 
-function OriginalPage({ path, id, source, doc, initialPage, context, answerText }) {
-  const browsing = source.kind === 'document';
-  const [page, setPage] = useState(initialPage);
+function OriginalPage({ path, id, source, doc, initialPage, context, answerText, page, setPage, indexMode, showText }) {
+  const search = !indexMode && (source.view==='search' || (source.kind==='search' && source.view!=='answer'));
+  const layers = indexMode || search;
+  const browsing = !layers && source.kind === 'document';
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
   const [loaded, setLoaded] = useState(false);
@@ -131,11 +205,23 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText 
   }, [zoomAt]);
   const max = doc.pages || 1;
   const location = '/api' + path + '/documents/' + id + '/pages/' + page;
+  useEffect(() => setLoaded(false), [location]);
   useEffect(() => {
     const ctrl = new AbortController();
-    setResult(null); setLoaded(false); setPlace(0); setError('');
+    setResult(null); setPlace(0); setError('');
     pageFrame.current?.scrollTo(0, 0);
     if (browsing) return () => ctrl.abort();
+    if (layers) {
+      const current = search && page === initialPage;
+      const provenance = current ? source.search : null;
+      const body = {search, chunk_index:current ? source.chunk_index ?? null : null,
+        channels:provenance?.channels || [], matches:(provenance?.matches || []).map(m=>[m.start,m.stop]),
+        spans:(provenance?.spans || []).map(s=>[s.start,s.stop])};
+      fetch(location + '/index-marks',{method:'POST',signal:ctrl.signal,headers:{'Content-Type':'application/json'},
+        body:JSON.stringify(body)}).then(async r=>{ if(!r.ok) throw Error(); return r.json(); })
+        .then(setResult).catch(()=>{if(!ctrl.signal.aborted) setError('Не удалось сопоставить разметку с оригиналом.');});
+      return () => ctrl.abort();
+    }
     const current = page === initialPage ? [source] : [];
     const cited = context.filter(s => s.document_id === id && s.page === page && (s.anchors?.length ||
       answerText.includes('#source-' + s.number + ')')));
@@ -146,20 +232,23 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText 
     const candidate = current[0]?.chunk_index != null && !anchors.length && !cited.length;
     const fallback = candidate ? (source.text || source.preview || '') : refs.length ?
       (answerText || current[0]?.preview || current[0]?.text || '') : '';
+    const exactOnly = source.kind==='graph' || source.view==='answer';
     fetch(location + '/marks', { method: 'POST', signal: ctrl.signal, headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({anchors: anchors.slice(0,60), exact_only:source.kind==='graph', fallback: fallback.slice(0,14000),
+      body: JSON.stringify({anchors: anchors.slice(0,60), exact_only:exactOnly, graph_span:source.kind==='graph' && page===initialPage ? source.span : null,
+        fallback: exactOnly ? '' : fallback.slice(0,14000),
         region: refs.length === 1 ? refs[0].region || 'full' : 'full'}) })
       .then(async r => { if (!r.ok) throw Error(); return r.json(); })
       .then(r => setResult(candidate ? {...r, mode:'fragment'} : r))
       .catch(() => { if (!ctrl.signal.aborted) setError('Не удалось определить положение текста.'); });
     return () => ctrl.abort();
-  }, [location, page, initialPage, source, id, context, answerText]);
+  }, [location, page, initialPage, source, id, context, answerText, browsing, layers, search]);
   useEffect(() => {
     if (!loaded || !result) return;
-    const el = pageFrame.current?.querySelector('[data-group="' + place + '"]');
+    const el = search ? pageFrame.current?.querySelector('.layer-bm25, .layer-vector') :
+      pageFrame.current?.querySelector('[data-group="' + place + '"]');
     if (el) el.scrollIntoView({block:'center', inline:'nearest'});
     else if (pageFrame.current) pageFrame.current.scrollTop = 0;
-  }, [result, loaded, place]);
+  }, [result, loaded, place, search]);
   const groups = result?.marks || [];
   const referenced = [...new Set(context.filter(s => s.document_id === id && s.page &&
     (s.anchors?.length || answerText.includes('#source-' + s.number + ')'))).map(s => s.page))].sort((a,b) => a-b);
@@ -173,13 +262,23 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText 
         <button className="quiet zoom-value" aria-label="Вернуть ширину страницы" title="Вернуть ширину страницы" onClick={() => zoomAt(1)}>{Math.round(zoom * 100)}%</button>
         <button className="quiet" aria-label="Увеличить масштаб" disabled={zoom >= 4} onClick={() => zoomAt(zoom * 1.25)}><ZoomIcon plus /></button>
       </div>
-      {groups.length > 1 && <button className="quiet" onClick={() => setPlace((place+1)%groups.length)}>
+      {!layers && groups.length > 1 && <button className="quiet" onClick={() => setPlace((place+1)%groups.length)}>
         К отметке {(place+1)%groups.length+1} из {groups.length}</button>}
-      {referenced.filter(p => p !== page).map(p => <button className="source-link" key={p}
+      {!layers && referenced.filter(p => p !== page).map(p => <button className="source-link" key={p}
         onClick={() => setPage(p)}>Основание на стр. {p}</button>)}
     </div>
-    {(!browsing || error) && <p className="reader-location" aria-live="polite">{error || (!result ? 'Находим строки на странице…' :
-      groups.length ? source.kind === 'graph' ? 'Жёлтым отмечен текст источника связи.' : result.mode === 'fragment' ? 'Жёлтым выделены строки открытого фрагмента поиска.' :
+    {layers && <div className="reader-location index-message" aria-live="polite">
+      {search && page===initialPage && legend(source)}
+      {indexMode && result?.chunks && <IndexKey chunks={result.chunks} overlap={groups.some(g=>g.chunks?.length>1)} />}
+      {error || (!result ? 'Сопоставляем со страницей…' : indexMode && !result.chunks?.length ? 'На странице нет привязанных фрагментов.' :
+        result.unplaced || result.mapped < result.total ? 'Часть разметки видна только в тексте.' :
+        search && page!==initialPage ? 'На этой странице нет выбранного результата поиска.' : '')}
+      {(error || result && (result.unplaced || result.mapped < result.total || !result.chunks?.length)) ?
+        <button className="source-link" onClick={showText}>Открыть разметку в тексте</button> : null}
+    </div>}
+    {!layers && (!browsing || error) && <p className="reader-location" aria-live="polite">{error || (!result ? 'Находим строки на странице…' :
+      groups.length ? result.mode === 'graph_excerpt' ? 'Выделена совпавшая часть цитаты. Вся цитата доступна в извлечённом тексте.' :
+        source.kind === 'graph' ? 'Жёлтым отмечен текст источника связи.' : result.mode === 'fragment' ? 'Жёлтым выделены строки открытого фрагмента поиска.' :
         result.mode === 'cells' ? 'Жёлтым выделены совпавшие ячейки строки.' :
         result.mode === 'quotes' ? 'Жёлтым выделены найденные в оригинале цитаты и значения из ответа.' :
         'Жёлтым выделены точные совпадения текста с ответом.' :
@@ -188,7 +287,7 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText 
       <div className="page-sheet" ref={sheet} style={{width: (zoom * 100) + '%'}}>
         <img key={location} alt={'Оригинал · ' + doc.name + ' · стр. ' + page} src={location + '/image'}
           onLoad={() => setLoaded(true)} onError={() => setError('Не удалось открыть страницу оригинала.')} />
-        {groups.flatMap((g, i) => g.boxes.map(([x,y,r,b], j) =>
+        {layers ? <PaperLayers marks={groups.filter(g=>g.layer)}/> : groups.filter(g=>!g.layer).flatMap((g, i) => g.boxes.map(([x,y,r,b], j) =>
           <mark className="paper-mark current" key={i+'-'+j} data-group={i} aria-label={g.text}
             style={{left:(x*100)+'%', top:(y*100)+'%', width:((r-x)*100)+'%', height:((b-y)*100)+'%'}}>
             <span>{g.text}</span></mark>))}
@@ -213,10 +312,18 @@ export function SourceReader({ path, source, documents, context, answerText = ''
   const [office, setOffice] = useState(null);
   const legacy = doc && !doc.pages && /\.(docx?|rtf|odt)$/i.test(doc.name);
   const [textMode, setTextMode] = useState(false);
+  const [indexMode,setIndexMode] = useState(false);
+  const [page,setPage] = useState(source.page || 1);
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const pages = doc?.pages || office?.pages;
   const original = Boolean(pages && !textMode);
+  const search = !indexMode && (source.view==='search' || (source.kind==='search' && source.view!=='answer'));
+  const layerText = !original && (indexMode || search);
+  const pagedText = doc?.pages && data?.chunks.every(c => c.page != null);
+  const visibleContext = useMemo(() => source.view==='answer' ?
+    context.filter(s=>s.number && answerText.includes('#source-'+s.number+')')) : context, [source.view,context,answerText]);
+  useEffect(()=>{if (!source.page && office?.page) setPage(office.page);},[source.page,office]);
   useEffect(() => { dialog.current.showModal(); }, []);
   useEffect(() => {
     if (!legacy || !id) return;
@@ -236,9 +343,10 @@ export function SourceReader({ path, source, documents, context, answerText = ''
     }).catch(() => { if (!ctrl.signal.aborted) setError('Не удалось открыть текст документа.'); });
     return () => ctrl.abort();
   }, [path, id, original]);
-  useEffect(() => { if (data) target.current?.scrollIntoView({ block: 'start' }); }, [data, original]);
+  useEffect(() => { if (data) target.current?.scrollIntoView({ block: 'start' }); }, [data, original, search, indexMode]);
   return <dialog ref={dialog} className="graph-dialog reader" aria-label="Текст источника" onClose={close}>
     <header className="dialog-header"><h2>{source.name}</h2>
+      {id && <button className="quiet layer-toggle" aria-pressed={indexMode} onClick={()=>setIndexMode(!indexMode)}>Разметка индекса</button>}
       {pages > 0 && <button className="quiet" onClick={() => setTextMode(!textMode)}>{original ? 'Извлечённый текст' : 'Оригинал'}</button>}
       <form method="dialog"><button className="quiet">Закрыть</button></form></header>
     {!id && (options.length ? <select aria-label="Версия документа" defaultValue="" onChange={e => setId(e.target.value)}>
@@ -246,11 +354,20 @@ export function SourceReader({ path, source, documents, context, answerText = ''
     </select> : <p>Исходник недоступен в этом чате.</p>)}
     {legacy && !office && <p role="status">Готовим страницы документа…</p>}
     {original && <OriginalPage path={path} id={id} source={source} doc={{...doc, pages}}
-      initialPage={source.page || office?.page || 1} context={context} answerText={answerText} />}
-    {id && !original && source.kind === 'document' && (data ? <div className="reader-body">{data.text}</div> : <p role="status">{error || 'Открываем документ…'}</p>)}
-    {id && !original && source.kind !== 'document' && <><p className="reader-location">{source.page ? 'Стр. ' + source.page + ' · ' : ''}
-      {source.quotes?.length || source.anchors?.length ? 'Жёлтым выделены совпавшие цитаты и значения.' : 'Жёлтым выделен открытый фрагмент источника.'}</p>
+      initialPage={source.page || office?.page || 1} page={page} setPage={setPage} indexMode={indexMode} showText={()=>setTextMode(true)}
+      context={visibleContext} answerText={answerText} />}
+    {id && layerText && <>{pagedText ? <div className="paper-bar">
+      <button className="quiet" aria-label="Предыдущая страница" disabled={page<=1} onClick={()=>setPage(page-1)}>←</button>
+      <span>Стр. {page} / {doc.pages}</span>
+      <button className="quiet" aria-label="Следующая страница" disabled={page>=doc.pages} onClick={()=>setPage(page+1)}>→</button>
+    </div> : doc?.pages && data ? <p className="reader-location">Для части фрагментов страница не сохранена. Показана разметка всего текста.</p> : null}
+      {search && legend(source)}
+      {data ? <IndexText data={data} page={pagedText ? page : null} source={source} search={search} target={target}/> :
+        <p role="status">{error || 'Открываем разметку…'}</p>}
+    </>}
+    {id && !original && !layerText && source.kind === 'document' && (data ? <div className="reader-body">{data.text}</div> : <p role="status">{error || 'Открываем документ…'}</p>)}
+    {id && !original && !layerText && source.kind !== 'document' && <>
       {!data ? <p role="status">{error || 'Открываем текст…'}</p> :
-        <TextWithMarks data={data} source={source} context={context} activeRef={target} uniqueDocument={options.length === 1} />}</>}
+        <TextWithMarks data={data} source={source} context={visibleContext} activeRef={target} uniqueDocument={options.length === 1} />}</>}
   </dialog>;
 }

@@ -5,6 +5,7 @@ import re
 import sqlite3
 
 from .config import get_settings
+from . import lexical
 
 
 def folder(sid):
@@ -35,13 +36,12 @@ def publish(sid, doc, rows):
 
 def ensure(sid, documents):
     """Import older Chroma chunks once, preserving their exact text and numbering."""
-    from .vector_store import get_collection
-
     with index(sid) as db:
         known = {r[0] for r in db.execute("SELECT doc FROM indexed")}
     for doc in documents:
         if doc in known:
             continue
+        from .vector_store import get_collection
         source = (folder(sid) / doc / "extracted.txt").read_text(encoding="utf-8")
         old = get_collection(sid).get(where={"document_id": doc}, include=["documents", "metadatas"])
         chunks = sorted(zip(old["metadatas"], old["documents"]), key=lambda pair: pair[0]["chunk_index"])
@@ -60,9 +60,6 @@ def ensure(sid, documents):
         publish(sid, doc, rows)
 
 
-_stop = set("и в во на по с со от к из как какой какая какие что это у ли для the of is a".split())
-
-
 def fits_result_limit(sid, docs, limit):
     if not docs:
         return False
@@ -76,20 +73,86 @@ def fits_result_limit(sid, docs, limit):
 
 
 def bm25_terms(query):
-    return [w for w in dict.fromkeys(re.findall(r"[^\W_]+", query.casefold())) if w not in _stop][:40]
+    # Old saved traces used unicode61 and exact words. Keep their UI faithful.
+    stop = set("и в во на по с со от к из как какой какая какие что это у ли для the of is a".split())
+    return [w for w in dict.fromkeys(re.findall(r"[^\W_]+", query.casefold())) if w not in stop][:40]
 
 
-def bm25(sid, doc_ids, query, limit):
-    words = bm25_terms(query)
-    if not words or not doc_ids:
+def _lexical_index(db, doc_ids):
+    # Raw passages and their rowids stay intact. The versioned side index can
+    # be built from any previous SQLite corpus without recomputing embeddings.
+    db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS lexical_v2 USING fts5(terms, surface, content='')""")
+    db.execute("CREATE TABLE IF NOT EXISTS lexical_docs_v2(doc TEXT PRIMARY KEY)")
+    for doc in doc_ids:
+        if db.execute("SELECT 1 FROM lexical_docs_v2 WHERE doc=?", (doc,)).fetchone():
+            continue
+        after = 0
+        while True:
+            rows = db.execute("""SELECT p.rowid,p.body FROM passages p WHERE p.doc=? AND p.rowid>?
+                AND NOT EXISTS(SELECT 1 FROM lexical_v2 v WHERE v.rowid=p.rowid)
+                ORDER BY p.rowid LIMIT 96""", (doc, after)).fetchall()
+            if not rows:
+                break
+            # Normalizing a large old report can be slow. Hold the writer lock
+            # only to publish this batch and skip rows a concurrent search added.
+            prepared = [(i, lexical.index_text(body), lexical.surface_text(body)) for i, body in rows]
+            slots = ",".join("?" for _ in prepared)
+            db.execute("BEGIN IMMEDIATE")
+            existing = {r[0] for r in db.execute(f"SELECT rowid FROM lexical_v2 WHERE rowid IN ({slots})",
+                                                 [r[0] for r in prepared])}
+            db.executemany("INSERT INTO lexical_v2(rowid,terms,surface) VALUES(?,?,?)",
+                           (row for row in prepared if row[0] not in existing))
+            db.commit()
+            after = rows[-1][0]
+        db.execute("INSERT OR IGNORE INTO lexical_docs_v2 SELECT doc FROM indexed WHERE doc=?", (doc,))
+        db.commit()
+
+
+def index_words(sid, doc):
+    with index(sid) as db:
+        _lexical_index(db, [doc])
+
+
+def bm25(sid, doc_ids, query, limit, phrases=None):
+    terms = lexical.query_terms([query]) if isinstance(query, str) else query
+    phrases = lexical.exact_phrases([query]) if isinstance(query, str) else phrases or {}
+    if not (terms or phrases) or not doc_ids:
         return []
-    expression = " OR ".join('"' + word + '"' for word in words)
+    keys = dict.fromkeys(term for forms in terms.values() for term in forms)
+    features = ["terms:" + lexical.fts_token(term) for term in keys]
+    features.extend('surface:"' + ' '.join(lexical.fts_token(term) for term in parts) + '"' for parts in phrases.values())
+    expression = " OR ".join(features)
     slots = ",".join("?" for _ in doc_ids)
     with index(sid) as db:
-        return [dict(row) for row in db.execute(f"""
-            SELECT doc, seq, page, body, bm25(passages) AS score FROM passages
-            WHERE passages MATCH ? AND doc IN ({slots}) ORDER BY score, doc, seq LIMIT ?
+        _lexical_index(db, doc_ids)
+        hits = [dict(row) for row in db.execute(f"""
+            SELECT p.doc,p.seq,p.page,p.body,p.start,p.stop,bm25(lexical_v2) AS score
+            FROM lexical_v2 JOIN passages p ON p.rowid=lexical_v2.rowid
+            WHERE lexical_v2 MATCH ? AND p.doc IN ({slots}) ORDER BY score,p.doc,p.seq LIMIT ?
         """, (expression, *doc_ids, limit))]
+    for hit in hits:
+        found = lexical.term_matches(hit["body"], max(0, hit["start"]), terms, phrases)
+        hit["matched_terms"] = list(dict.fromkeys(m["term"] for m in found))
+        hit["matches"] = found if hit["start"] >= 0 else []
+    return hits
+
+
+def chunk_spans(sid, groups):
+    """Look up coordinates for vector results. Never infer a location from a preview."""
+    by_doc = {}
+    for group in groups:
+        for hit in group:
+            by_doc.setdefault(hit["doc"], {})[hit["seq"]] = hit["body"]
+    spans = {}
+    with index(sid) as db:
+        for doc, seqs in by_doc.items():
+            slots = ",".join("?" for _ in seqs)
+            for row in db.execute(f"SELECT seq,start,stop,body FROM passages WHERE doc=? AND seq IN ({slots})",
+                                  (doc, *seqs)):
+                if (row["start"] >= 0 and row["body"] == seqs[row["seq"]]
+                        and row["stop"] - row["start"] == len(row["body"])):
+                    spans[doc, row["seq"]] = [row["start"], row["stop"]]
+    return spans
 
 
 def complete_rows(sid, hits):
@@ -135,5 +198,9 @@ def read_document(sid, doc):
     ensure(sid, [doc])
     with index(sid) as db:
         chunks = [dict(row) for row in db.execute(
-            "SELECT seq, page, start, stop FROM passages WHERE doc=? ORDER BY seq", (doc,))]
+            "SELECT seq, page, start, stop, CASE WHEN start<0 OR stop<=start THEN body END AS unplaced "
+            "FROM passages WHERE doc=? ORDER BY seq", (doc,))]
+    for chunk in chunks:
+        if chunk["unplaced"] is None:
+            del chunk["unplaced"]
     return {"text": (base / "extracted.txt").read_text(encoding="utf-8"), "chunks": chunks}

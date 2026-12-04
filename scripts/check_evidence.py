@@ -58,7 +58,7 @@ async def check(url):
             answer = page.get_by_role("article", name="Ответ").last
             await expect(answer).to_contain_text("270", timeout=180_000)
             await expect(answer).to_contain_text("5")
-            await answer.get_by_text("Фрагменты поиска").click()
+            await answer.get_by_text("Источники ответа").click()
             await answer.locator(".sources button").filter(has_text="стр. 3").first.click()
             reader = page.get_by_role("dialog", name="Текст источника")
             mark = reader.locator("mark.current").first
@@ -92,7 +92,7 @@ async def check(url):
             await expect(answer.get_by_role("button", name="Ход поиска")).to_have_attribute("aria-expanded","true")
             rail = answer.get_by_role("navigation", name="Выполненные шаги")
             await rail.get_by_role("button", name="Поиск в документах").first.click()
-            await answer.get_by_text("Этапы поиска", exact=True).click()
+            await answer.get_by_text("Инструмент поиска", exact=True).click()
             await answer.get_by_role("button", name="Поисковые формулировки").click()
             await expect(answer.locator(".search-queries li")).to_have_text(trace["queries"]["queries"])
             branches = answer.locator(".search-fork")

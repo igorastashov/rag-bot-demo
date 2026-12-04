@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from functools import partial
 from hashlib import sha256
 import json
 import logging
@@ -8,7 +9,7 @@ from pathlib import Path
 
 from .config import get_settings
 from .document_text import DocumentError, extract_document
-from .pdf_ingestion import chunk_spans
+from .pdf_ingestion import chunk_spans, legacy_chunk_spans
 from .office_preview import preview_pdf
 from .vector_store import add_documents, get_collection
 from . import passages
@@ -26,6 +27,7 @@ class Document:
     pages: int | None
     ocr_pages: int
     chunks: int
+    chunking: str | None = None
 
 
 def _session_folder(session_id: str) -> Path:
@@ -60,6 +62,16 @@ def ingest_document(session_id: str, data: bytes, name: str = PASTED_TEXT_NAME, 
     manifest = folder / "document.json"
     if manifest.is_file():
         return Document(**json.loads(manifest.read_text(encoding="utf-8")))
+    pending_manifest = folder / "document.pending"
+    interrupted = pending_manifest.is_file()
+    chunking = "sentences-v1"
+    if interrupted:
+        try:
+            chunking = json.loads(pending_manifest.read_text(encoding="utf-8")).get("chunking")
+        except json.JSONDecodeError:
+            # Older versions wrote the legacy pending manifest in place.
+            chunking = None
+    split = partial(chunk_spans, tabular=Path(name).suffix.lower() in {".csv",".tsv"}) if chunking == "sentences-v1" else legacy_chunk_spans
 
     try:
         preview = preview_pdf(data, name)
@@ -72,7 +84,7 @@ def ingest_document(session_id: str, data: bytes, name: str = PASTED_TEXT_NAME, 
     rows = []
     base = 0
     for part in extracted.parts:
-        for start, stop in chunk_spans(part.text):
+        for start, stop in split(part.text):
             text = part.text[start:stop]
             rows.append((text, digest, len(chunks), part.page, base + start, base + start + len(text)))
             item = {
@@ -87,16 +99,16 @@ def ingest_document(session_id: str, data: bytes, name: str = PASTED_TEXT_NAME, 
             chunks.append(text)
         base += len(part.text) + 2
 
-    document = Document(digest, name, extracted.pages, extracted.ocr_pages, len(chunks))
+    document = Document(digest, name, extracted.pages, extracted.ocr_pages, len(chunks), chunking)
     ids = [f"{session_id}:{digest}:{index}" for index in range(len(chunks))]
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "original").write_bytes(data)
     if preview:
         (folder / "preview.pdf").write_bytes(preview)
     (folder / "extracted.txt").write_text("\n\n".join(part.text for part in extracted.parts), encoding="utf-8")
-    pending_manifest = folder / "document.pending"
-    interrupted = pending_manifest.is_file()
-    pending_manifest.write_text(json.dumps(asdict(document), ensure_ascii=False), encoding="utf-8")
+    staged = folder / "document.staging"
+    staged.write_text(json.dumps(asdict(document), ensure_ascii=False), encoding="utf-8")
+    staged.replace(pending_manifest)
     try:
         remaining = list(range(len(chunks)))
         if interrupted:
@@ -124,6 +136,9 @@ def ingest_document(session_id: str, data: bytes, name: str = PASTED_TEXT_NAME, 
                 progress("index", done, len(chunks))
             start += len(batch)
         passages.publish(session_id, digest, rows)
+        if progress:
+            progress("words", 0, 0)
+        passages.index_words(session_id, digest)
         pending_manifest.replace(manifest)
     except Exception:
         try:

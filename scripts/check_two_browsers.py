@@ -56,7 +56,7 @@ async def ask(page: Page, own: str, other: str) -> str:
     answer = page.get_by_role("article", name="Ответ").last
     await expect(answer).to_contain_text(own, timeout=LONG_TIMEOUT)
     await expect(answer).not_to_contain_text(other)
-    await answer.get_by_text("Фрагменты поиска").click()
+    await answer.get_by_text("Источники ответа").click()
     await expect(answer.locator("details.sources[open]")).to_contain_text(FILENAME)
     return graph_stage
 

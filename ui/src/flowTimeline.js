@@ -2,10 +2,11 @@ const searchStage = /^(?:search-\d+-)?(?:queries|vectors|semantic|lexical|fusion
 
 export const toolTitles = {
   search:'Поиск в документах', read_page:'Чтение оригинала', calculate:'Расчёт',
-  python_analysis:'Анализ в Python', finish:'Проверка ответа',
+  python_analysis:'Анализ в Python', finish:'Подготовка ответа',
 };
 const revisions = new Set(['replace', 'extend', 'shorten']);
 const toolByTitle = Object.fromEntries(Object.entries(toolTitles).map(([tool,title]) => [title,tool]));
+toolByTitle['Проверка ответа'] = 'finish';
 
 // Replay persisted and streaming events identically. Keep the identity of a proposed
 // action when its tool starts, even when a subsequent plan describes it differently.
@@ -66,6 +67,12 @@ export function timeline(steps, live) {
       previousPlan = step;
       continue;
     }
+    if (step.id === 'answer' && previousTool?.tool === 'finish' &&
+        previousTool.step.verdict === 'ok' && step.outcome !== 'partial') {
+      previousTool.delivery = step;
+      if (pending.length) previousTool.unfinished = pending;
+      continue;
+    }
     const tool = step.action || toolByTitle[step.title];
     let proposal;
     if (tool && pending.length) {
@@ -75,12 +82,13 @@ export function timeline(steps, live) {
         pending = pending.filter(r => r !== proposal);
       }
     }
-    const row = {key:proposal?.key || step.id, task:proposal?.task, step, children:[]};
+    const display = tool === 'finish' ? {...step,title:toolTitles.finish} : step;
+    const row = {key:proposal?.key || step.id, task:proposal?.task, tool, step:display, children:[]};
     rows.push(row);
     if (tool) previousTool = row;
     if (tool === 'search') search = row;
     if (step.id === 'answer' && pending.length) row.unfinished = pending;
   }
-  if (live && !rows.some(r=>r.step.id === 'answer')) rows.push(...pending);
+  if (live && !steps.some(s=>s.id === 'answer')) rows.push(...pending);
   return rows;
 }

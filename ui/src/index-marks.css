@@ -1,0 +1,11 @@
+.layer-legend {display:inline-flex; flex-wrap:wrap; align-items:center; gap:.8rem; color:var(--muted); font-size:.82rem}
+.layer-legend span {display:inline-flex; align-items:center; gap:.3rem}
+.layer-legend i {display:inline-block; width:1em; height:.8em; border-radius:2px}
+.reader .layer-toggle[aria-pressed="true"] {color:var(--ink); text-decoration:underline; text-underline-offset:.22em}
+.reader-body .indexed-range {color:inherit; border-radius:2px}
+.reader .chunk-number {color:#594b40; font:600 .68rem/1.05 system-ui; padding:0 .18em; user-select:none}
+.paper-mark.indexed-box {opacity:.66}
+.paper-mark.indexed-box .chunk-number {position:absolute; right:100%; top:0; border:1px solid #a7988a; border-radius:2px; background:#fffaf4}
+.unplaced-chunk small {color:var(--muted)}
+.index-message {display:flex; flex-wrap:wrap; align-items:center; gap:.5em}
+.reader .index-text {min-height:0}

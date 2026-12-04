@@ -32,7 +32,7 @@ def check():
     with TemporaryDirectory() as folder, patch.object(ingestion, "_session_folder", return_value=Path(folder)), \
          patch.object(ingestion, "get_collection", return_value=index), \
          patch.object(ingestion, "add_documents", side_effect=index.write), \
-         patch.object(ingestion.passages, "publish") as publish:
+         patch.object(ingestion.passages, "index_words") as words, patch.object(ingestion.passages, "publish") as publish:
         try:
             ingestion.ingest_document("resume-test", text, "замеры.txt", interrupt)
         except SystemExit:
@@ -52,6 +52,7 @@ def check():
         assert missing in index.written and stale in index.written
         assert len(index.rows) == doc.chunks and ingestion.list_documents("resume-test") == [doc]
         publish.assert_called_once()
+        words.assert_called_once_with("resume-test", doc.id)
     print("Interrupted upload resumed with every fragment and its original metadata.")
 
 

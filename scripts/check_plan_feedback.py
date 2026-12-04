@@ -6,9 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from httpx import ReadTimeout
+from pydantic import ValidationError
 
 from app import document_agent, passages
-from app.agent_tools import Finish, MissingOperand, Operand, Verdict, _operand
+from app.agent_tools import Finish, MissingOperand, Operand, Search, Verdict, _operand, choice_schema
 from app.retrieval import Trace
 
 
@@ -49,6 +50,55 @@ def check():
     assert trace.steps["plan-3"]["change"] == "replace" and trace.steps["plan-3"]["reviews"] == "tool-2"
     assert trace.steps["tool-4"]["verdict"] == "ok"
     print("Rejected draft, feedback in next state, revised tool, accepted answer OK")
+
+
+def check_plan_scope(compact=False):
+    supported = ("search", "calculate", "finish")
+    initial = choice_schema((Search,), supported)
+    decision = dict(goal="Проверить запись", review="initial", change="initial", finding="",
+                    function=dict(tool_name_discriminator="search", query="объём"))
+    for invalid in [("calculate",), ("search","read_page"), ("search","python_analysis"), ("search","finish","search")]:
+        try:
+            initial.model_validate({**decision, "remaining":[dict(task="Шаг", tool=t) for t in invalid]})
+        except ValidationError:
+            continue
+        raise AssertionError(f"Invalid proposed route accepted: {invalid}")
+    initial.model_validate({**decision,"remaining":[dict(task="Шаг", tool=t) for t in supported]})
+
+    doc = SimpleNamespace(id="site", name="Объекты.pdf", pages=7)
+    body = "Таблица. Павильон «Лира». Места в зале: 42."
+    goal = "Назвать вместимость зала"
+    trace = Trace(lambda _: None)
+    def route(messages,schema,**kwargs):
+        payload = json.loads(messages[-1]["content"])
+        if schema is Verdict:
+            assert payload["источники"][0]["текст"] == body
+            if compact:
+                assert payload["ответ"] == "42 места [1]"
+            return Verdict(decision="ok",finding="В строке объекта указаны 42 места.")
+        if not payload["результаты инструментов"]:
+            assert body not in str(messages)
+            assert payload["документы"] == {"D1":{"файл":doc.name,"страниц":7}}
+            assert payload["инструменты для планирования"] == ["search","read_page","calculate","finish"]
+            args = dict(tool_name_discriminator="search",query="вместимость павильон")
+        else:
+            args = dict(tool_name_discriminator="finish",answer="42 места [1].",facts=[],marks=[])
+            if compact:
+                args.update(answer="42 места [1]. В журнале есть также запись предыдущей проверки.",
+                            single_value={"value":"42","unit":"места"})
+        return schema.model_validate(dict(goal=goal,review="ok",change="continue",finding="",one_number_requested=compact,
+            remaining=[dict(task=goal,tool=args["tool_name_discriminator"])],function=args))
+    hit = (dict(document_id=doc.id,name=doc.name,page=3,chunk_index=0),body)
+    with patch.object(document_agent,"structured",route), patch.object(document_agent,"retrieve",return_value=[hit]), \
+         patch.object(document_agent,"outline",return_value=({},{})), patch.object(document_agent,"inspect_page") as inspect, \
+         patch.object(document_agent.analysis_client,"available",return_value=False):
+        question = "Сколько мест в зале павильона «Лира» согласно таблице?"
+        answer, _ = document_agent.run("test",question + (" Верни только число с единицей." if compact else ""),[doc],[],trace,5)
+        inspect.assert_not_called()
+    assert answer == ("42 места [1]" if compact else "42 места [1].") and trace.steps["tool-2"]["checked_sources"] == [1]
+    assert trace.steps["plan-1"]["documents"] == [{"файл":doc.name,"страниц":7}]
+    assert "tool_catalog" not in trace.steps["plan-2"]
+    print("Planner scope has only catalog and supported tools; unambiguous labeled row verified without extra page read")
 
 
 def check_new_evidence():
@@ -101,7 +151,7 @@ def check_selection_fallback():
     hit = (dict(document_id=doc.id, name=doc.name, page=None, chunk_index=0), "Архив открыт по средам.")
     goal = "Назвать день работы архива"
     trace = Trace(lambda _: None)
-    drafts = iter(["По средам [99].", "По средам [1]."])
+    drafts = iter(["По средам [99].", "По средам.", "По средам [1]."])
     def decide(messages, schema, **kwargs):
         if schema is Finish:
             return Finish(answer=next(drafts), marks=[], facts=[])
@@ -117,8 +167,9 @@ def check_selection_fallback():
     with patch.object(document_agent,"structured",decide), patch.object(document_agent,"retrieve",return_value=[hit]):
         answer, _ = document_agent.run("test", "В какой день открыт архив?", [doc], [], trace, 5)
     assert trace.steps["tool-2"]["outcome"] == "error" and "номера" in trace.steps["tool-2"]["detail"]
-    assert answer == "По средам [1]." and trace.steps["tool-3"]["verdict"] == "ok"
-    print("Fallback draft with invented citation rejected, corrected draft went through the normal verifier")
+    assert trace.steps["tool-3"]["outcome"] == "error" and "ссылку" in trace.steps["tool-3"]["detail"]
+    assert answer == "По средам [1]." and trace.steps["tool-4"]["verdict"] == "ok"
+    print("Drafts with invented or absent citations rejected, corrected draft went through the normal verifier")
 
 
 def check_missing_operands():
@@ -139,7 +190,7 @@ def check_missing_operands():
         model = schema.model_json_schema()
         if tool == "read_page":
             assert "Calculate" not in str(model["properties"]["function"])
-            assert "PythonAnalysis" not in str(model["properties"]["function"])
+            assert "PythonAnalysis" in str(model["properties"]["function"])
         if tool == "calculate":
             assert "Calculate" in str(model["properties"]["function"])
         return schema.model_validate(dict(goal="Сравнить длительности", requirements=["computation"], review="ok",
@@ -147,7 +198,8 @@ def check_missing_operands():
             function=dict(tool_name_discriminator=tool, **args)))
     trace = Trace(lambda _: None)
     with patch.object(document_agent,"structured",decide), patch.object(document_agent,"retrieve",return_value=[hit]), \
-         patch.object(document_agent,"outline",return_value=({},{})), patch.object(document_agent,"inspect_page",return_value=page):
+         patch.object(document_agent,"outline",return_value=({},{})), patch.object(document_agent,"inspect_page",return_value=page), \
+         patch.object(document_agent.analysis_client,"available",return_value=True):
         answer, _ = document_agent.run("test","На сколько выросло время цикла?",[doc],[],trace,5)
     assert answer == "Рост составил 4 минуты [2]."
     assert trace.steps["tool-3"]["outcome"] == "error" and trace.steps["tool-5"]["calculation"]["value"] == "4"
@@ -202,6 +254,8 @@ def check_final_budget(elapsed, expect_verified):
 
 if __name__ == "__main__":
     check()
+    check_plan_scope()
+    check_plan_scope(compact=True)
     check_new_evidence()
     check_row_boundaries()
     check_selection_fallback()

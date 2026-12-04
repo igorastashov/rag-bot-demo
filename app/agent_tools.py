@@ -5,7 +5,7 @@ import operator
 import re
 from typing import ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator, model_validator
 from sgr_agent_core.next_step_tool import NextStepToolsBuilder
 
 from .page_evidence import Region
@@ -74,9 +74,21 @@ class PlannedTask(Schema):
 
 
 class Plan(Schema):
+    # Keep defaults for replayed plans. The live model must explicitly choose the
+    # output contract, including an empty constraint for ordinary questions.
+    @staticmethod
+    def _format_schema(schema):
+        required = schema.setdefault("required", [])
+        required.extend(name for name in ("requested_format", "one_number_requested") if name not in required)
+
+    model_config = ConfigDict(json_schema_extra=_format_schema)
     goal: str = Field(min_length=1, max_length=260, description="User-visible deliverable in Russian")
+    requested_format: str = Field(default="", max_length=180,
+        description="Copy the user's explicit constraint on the final answer's length or form. Empty if unspecified.")
+    one_number_requested: bool = Field(default=False,
+        description="True only if the user explicitly requests one numerical value, with optional unit and citations.")
     requirements: list[Literal["original_page", "computation", "plot"]] = Field(default_factory=list, max_length=3,
-        description="What the question requires: original_page if the answer depends on visual layout, computation for derived values, plot for a requested chart. Empty for ordinary lookup.")
+        description="User deliverables. original_page only for an explicitly requested inspection of the original. For unresolved visual evidence choose read_page as a task. computation for derived values, plot for a requested chart. Empty for a lookup.")
     review: Literal["initial", "ok", "feedback"]
     change: Literal["initial", "continue", "shorten", "extend", "replace"] = Field(description="How the remaining plan changed after the observation. Simply completing a planned step means continue.")
     finding: str = Field(max_length=280, description="Short observable result of the previous tool, or missing evidence. Empty on the first step.")
@@ -89,6 +101,15 @@ class Plan(Schema):
         if isinstance(value, str) and len(value) > 280:
             return value[:279].rsplit(" ", 1)[0].rstrip() + "…"
         return value
+
+    @model_validator(mode="after")
+    def check_current_action(self):
+        action = getattr(self, "function", None)
+        if action and self.remaining[0].tool != action.tool_name:
+            raise ValueError("Инструмент первого пункта плана должен совпадать с выбранным действием.")
+        if any(task.tool == "finish" for task in self.remaining[:-1]):
+            raise ValueError("Подготовка ответа завершает план.")
+        return self
 
 
 class Verdict(Schema):
@@ -113,17 +134,29 @@ class EvidenceMark(Schema):
     quote: str = Field(min_length=1, max_length=260, description="Exact consecutive words or table cells on the page. One short quote for each decisive row or diagram label.")
 
 
+class SingleValue(Schema):
+    value: str = Field(min_length=1, max_length=70, pattern=r"^[+−-]?[0-9][0-9 .,  '’]*$")
+    unit: str = Field(max_length=45, description="Displayed measurement unit, empty for unitless values")
+
+
 class Finish(Schema):
     """Deliver a cited answer, an explicit lack of evidence, or a clarifying question."""
     tool_name: ClassVar[str] = "finish"
-    answer: str = Field(min_length=1, max_length=9500, description="User-facing answer in the language of the original question, with source references.")
+    answer: str = Field(min_length=1, max_length=9500, description="Direct answer with inline source references. Match the requested format exactly. Include intermediate work only when the user asks for it.")
     facts: list[Fact] = Field(max_length=4, description="Up to four cited subject-relation-object triples from the answer. Empty if insufficient evidence.")
     marks: list[EvidenceMark] = Field(max_length=12, description="Precise source phrases or cells to highlight on original pages.")
+    single_value: SingleValue | None = Field(default=None,
+        description="For a requested single numerical answer, give its verified value and unit here. Null for other formats or insufficient evidence.")
 
 
-@lru_cache(maxsize=12)
-def choice_schema(available):
-    return NextStepToolsBuilder.build_NextStepTools(list(available), base_reasoning_cls=Plan)
+@lru_cache(maxsize=32)
+def choice_schema(available, supported=()):
+    plan = Plan
+    if supported:
+        task = create_model("PlannedAction", __base__=PlannedTask, tool=(Literal[supported], ...))
+        plan = create_model("DocumentPlan", __base__=Plan,
+                            remaining=(list[task], Plan.model_fields["remaining"]))
+    return NextStepToolsBuilder.build_NextStepTools(list(available), base_reasoning_cls=plan)
 
 
 def compact(s):
