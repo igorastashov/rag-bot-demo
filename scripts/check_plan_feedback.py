@@ -253,6 +253,32 @@ def check_final_budget(elapsed, expect_verified):
     print("Finalization clock", elapsed, "seconds, verified:", expect_verified)
 
 
+def check_uncited_limit():
+    doc = SimpleNamespace(id="card", name="Notebook.txt", pages=None)
+    body = "Intake temperature: 12 °C."
+    question = "What was the 2024 discharge temperature?"
+    message = "I could not find a discharge temperature for 2024 in the retrieved text."
+    hit = (dict(document_id=doc.id, name=doc.name, page=None, chunk_index=0), body)
+    actions = iter([dict(tool_name_discriminator="search", query=question),
+                    dict(tool_name_discriminator="finish", answer=message, answer_kind="insufficient_evidence",
+                         confidence="low", citations=[], facts=[])])
+
+    def decide(messages, schema, **options):
+        if schema is Verdict:
+            data = json.loads(messages[-1]["content"])
+            assert data["источники"][0]["текст"] == body and not data["проверенные цитаты"]
+            return Verdict(decision="ok", finding="The recorded measurement concerns intake.")
+        action = next(actions)
+        return schema.model_validate(dict(goal=question, review="ok", change="continue", finding="",
+            remaining=[dict(task=question, tool=action["tool_name_discriminator"])], function=action))
+
+    trace = Trace(lambda _: None)
+    with patch.object(document_agent, "structured", decide), patch.object(document_agent, "retrieve", return_value=[hit]):
+        answer, _ = document_agent.run("test", question, [doc], [], trace, 5)
+    assert answer == message and trace.steps["tool-2"]["confidence"] == "low"
+    print("Limitation without a fabricated quote verified against retrieved evidence")
+
+
 if __name__ == "__main__":
     check()
     check_plan_scope()
@@ -262,6 +288,7 @@ if __name__ == "__main__":
     check_selection_fallback()
     check_missing_operands()
     check_wrapped_quote()
+    check_uncited_limit()
     check_final_budget(361, True)
     check_final_budget(410, False)
     check_final_budget(450, False)

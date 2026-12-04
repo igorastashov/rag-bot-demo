@@ -147,6 +147,8 @@ class Finish(Schema):
     facts: list[Fact] = Field(max_length=4, description="Up to four cited subject-relation-object triples from the answer. Empty if insufficient evidence.")
     citations: list[Citation] = Field(max_length=24, description="Verbatim evidence for each inline [N]. For an original page use the table or OCR/text layer. Empty only for missing evidence or a clarification.")
     confidence: Literal["high", "medium", "low"] = Field(description="Evidence strength for the answer. Low if evidence is missing.")
+    answer_kind: Literal["answer", "insufficient_evidence", "clarification"] = Field(default="answer",
+        description="Use answer for factual claims, including an explicit statement of absence found in a document. Use insufficient_evidence or clarification for a limitation or question with no unsupported claims.")
     single_value: SingleValue | None = Field(default=None,
         description="For a requested single numerical answer, give its verified value and unit here. Null for other formats or insufficient evidence.")
 
