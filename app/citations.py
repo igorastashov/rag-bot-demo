@@ -41,9 +41,12 @@ def verify(citations, linked, sources, aliases):
         if citation.doc_id != aliases[src["document_id"]]:
             raise ValueError(f"Уточните документ для цитаты [{n}].")
         # A generated visual description cannot corroborate its own claims.
-        field = ("table" if src.get("table") else "layout") if src.get("kind") == "page" else "text"
-        match = _literal(citation.quote, src.get(field) or "")
-        if match is None:
+        fields = ("table","layout") if src.get("kind") == "page" else ("text",)
+        for field in fields:
+            match = _literal(citation.quote, src.get(field) or "")
+            if match is not None:
+                break
+        else:
             raise ValueError(f"Цитата [{n}] не найдена дословно. Скопируйте подтверждающую строку из источника.")
         verified.append({"source": n, "doc_id": src["document_id"], "page": src.get("page"),
                          "quote": match.group(), "field": field, "start": match.start(), "stop": match.end()})

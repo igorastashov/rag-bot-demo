@@ -388,7 +388,7 @@ def run(sid, question, docs, history, trace, k):
                           "visual": hit["visual"]}
                 if hit.get("table"):
                     result["ячейки оригинала по строкам и столбцам"] = hit["table"]
-                else:
+                if hit.get("layout"):
                     result[hit["reading_method"]] = hit["layout"]
                 trace.finish(key, location, queries=[action.focus, hit["visual"]], hits=[hit])
             elif isinstance(action, Calculate):
@@ -459,8 +459,9 @@ def run(sid, question, docs, history, trace, k):
                           "предмет с учётом беседы": question, "контекст беседы": dialogue[-1:], "ответ": action.answer,
                           "тип ответа": action.answer_kind,
                           "источники": [{"номер": n, "имя": sources[n-1]["name"], "стр": sources[n-1].get("page"),
-                                        "раздел": sources[n-1].get("section"), "текст": ((sources[n-1].get("table") or sources[n-1].get("layout", "")) if
-                                        sources[n-1].get("kind") == "page" else sources[n-1]["text"])[:excerpt_limit]}
+                                        "раздел": sources[n-1].get("section"), "текст": (sources[n-1].get("layout","") if
+                                        sources[n-1].get("kind") == "page" else sources[n-1]["text"])[:excerpt_limit],
+                                        **({"таблица":sources[n-1]["table"][:excerpt_limit]} if sources[n-1].get("table") else {})}
                                         for n in reviewed],
                           "проверенные цитаты": quotes, "расчёты": calculations,
                           "арифметическая сверка таблиц": included_tables,
