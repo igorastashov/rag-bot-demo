@@ -7,6 +7,7 @@ import { IndexText, IndexKey, PaperLayers, legend } from './IndexMarks';
 
 function sourceLabel(ref) {
   const page = ref.page ? ' · стр. ' + ref.page : '';
+  if (ref.table_row) return ref.name + page + ' · строка таблицы';
   if (ref.context_kind === 'page_text') return ref.name + page;
   return ref.name + page + (ref.kind === 'page' ? ' · ' + ref.region_label :
     ref.chunk_index != null ? ' · фр. ' + (ref.chunk_index + 1) : '');
@@ -226,7 +227,10 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText,
     const current = page === initialPage ? [source] : [];
     const cited = context.filter(s => s.document_id === id && s.page === page && (s.anchors?.length ||
       answerText.includes('#source-' + s.number + ')')));
-    const refs = [...new Set([...current, ...cited])];
+    const allRefs = [...new Set([...current, ...cited])];
+    const tableRows = allRefs.filter(s=>s.table_row && s.anchors?.length)
+      .map(s=>({chunk_index:s.chunk_index, anchors:s.anchors}));
+    const refs = allRefs.filter(s=>!s.table_row);
     const anchors = new Set(refs.flatMap(s => s.anchors || []));
     const quoteSpans = [];
     for (const ref of refs) {
@@ -243,11 +247,11 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText,
       (answerText || current[0]?.preview || current[0]?.text || '') : '';
     const exactOnly = source.kind==='graph' || source.view==='answer';
     fetch(location + '/marks', { method: 'POST', signal: ctrl.signal, headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({anchors: [...anchors].slice(0,60), quote_spans:quoteSpans.slice(0,60), exact_only:exactOnly, graph_span:source.kind==='graph' && page===initialPage ? source.span : null,
+      body: JSON.stringify({anchors: [...anchors].slice(0,60), table_rows:tableRows, quote_spans:quoteSpans.slice(0,60), exact_only:exactOnly, graph_span:source.kind==='graph' && page===initialPage ? source.span : null,
         fallback: exactOnly ? '' : fallback.slice(0,14000),
         region: refs.length === 1 ? refs[0].region || 'full' : 'full'}) })
       .then(async r => { if (!r.ok) throw Error(); return r.json(); })
-      .then(r => setResult(candidate ? {...r, mode:'fragment'} : r))
+      .then(r => setResult(candidate && !tableRows.length ? {...r, mode:'fragment'} : r))
       .catch(() => { if (!ctrl.signal.aborted) setError('Не удалось определить положение текста.'); });
     return () => ctrl.abort();
   }, [location, page, initialPage, source, id, context, answerText, browsing, layers, search]);
@@ -288,6 +292,7 @@ function OriginalPage({ path, id, source, doc, initialPage, context, answerText,
     {!layers && (!browsing || error) && <p className="reader-location" aria-live="polite">{error || (!result ? 'Находим строки на странице…' :
       groups.length ? ['graph_excerpt','quote_excerpt'].includes(result.mode) ? 'Выделена совпавшая часть цитаты. Вся цитата доступна в извлечённом тексте.' :
         source.kind === 'graph' ? 'Жёлтым отмечен текст источника связи.' : result.mode === 'fragment' ? 'Жёлтым выделены строки открытого фрагмента поиска.' :
+        result.mode === 'table_cells' ? 'Выделены строка, заголовок и значение из таблицы.' :
         result.mode === 'cells' ? 'Жёлтым выделены совпавшие ячейки строки.' :
         result.mode === 'quotes' ? 'Жёлтым выделены найденные в оригинале цитаты и значения из ответа.' :
         'Жёлтым выделены точные совпадения текста с ответом.' :
@@ -371,12 +376,15 @@ export function SourceReader({ path, source, documents, context, answerText = ''
       <button className="quiet" aria-label="Следующая страница" disabled={page>=doc.pages} onClick={()=>setPage(page+1)}>→</button>
     </div> : doc?.pages && data ? <p className="reader-location">Для части фрагментов страница не сохранена. Показана разметка всего текста.</p> : null}
       {search && legend(source)}
-      {data ? <IndexText data={data} page={pagedText ? page : null} source={source} search={search} target={target}/> :
+      {search && source.table_row && page===source.page ? <div className="reader-body">{source.text}</div> :
+       data ? <IndexText data={data} page={pagedText ? page : null} source={source} search={search} target={target}/> :
         <p role="status">{error || 'Открываем разметку…'}</p>}
     </>}
     {id && !original && !layerText && source.kind === 'document' && (data ? <div className="reader-body">{data.text}</div> : <p role="status">{error || 'Открываем документ…'}</p>)}
     {id && !original && !layerText && source.kind !== 'document' && <>
-      {!data ? <p role="status">{error || 'Открываем текст…'}</p> :
+      {source.table_row ? <div className="reader-body">{source.text.split('\n').map((line,i)=><div key={i}>
+        {source.anchors?.some(q=>line.includes(q) || q.includes(line)) ? <mark className="current">{line}</mark> : line}
+      </div>)}</div> : !data ? <p role="status">{error || 'Открываем текст…'}</p> :
         <TextWithMarks data={data} source={source} context={visibleContext} activeRef={target} uniqueDocument={options.length === 1} />}</>}
   </dialog>;
 }

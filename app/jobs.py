@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 from time import sleep
 from uuid import uuid4
 
-from . import workspace
+from . import workspace, structured_tables
 from .document_ingestion import MAX_UPLOAD_BYTES, graph_documents, ingest_document, list_documents
 from .document_text import DocumentError
 
@@ -19,11 +19,12 @@ log = logging.getLogger(__name__)
 folder = workspace.root / "jobs"
 document_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="documents")
 graph_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="graphs")
+table_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tables")
 FIELDS = "id, kind, name, stage, done, total, detail"
 
 
 def _dispatch(row):
-    pool = graph_worker if row["kind"] == "graph" else document_workers
+    pool = {"graph":graph_worker, "tables":table_worker}.get(row["kind"], document_workers)
     pool.submit(_run, dict(row))
 
 
@@ -41,6 +42,13 @@ def activity(sid):
         rows = [dict(row) for row in db.execute(f"SELECT {FIELDS}, signature FROM jobs WHERE session=? ORDER BY rowid", (sid,))]
     # Read the manifest after the jobs so a ready upload is visible in this snapshot.
     documents = list_documents(sid)
+    if structured_tables.SOCKET:
+        seen = {row["signature"] for row in rows if row["kind"]=="tables"}
+        for doc in documents:
+            if doc.id not in seen and doc.name.lower().endswith(".pdf"):
+                new = _schedule_tables(sid, doc.id, doc.name)
+                if new:
+                    rows.append(new)
     graph_key = None
     if any(row["kind"] == "graph" for row in rows):
         payload = _graph_payload(sid, [doc.id for doc in documents])
@@ -48,9 +56,23 @@ def activity(sid):
             graph_key = sha256(payload).hexdigest()
     for row in rows:
         signature = row.pop("signature")
+        if row["kind"] == "tables":
+            row["document_id"] = signature
         if row["kind"] == "graph":
             row["current"] = signature == graph_key
     return {"jobs": rows, "documents": [asdict(doc) for doc in documents]}
+
+
+def _schedule_tables(sid, doc, name):
+    jid = str(uuid4())
+    with workspace.database(write=True) as db:
+        cur = db.execute("INSERT OR IGNORE INTO jobs(id,session,kind,signature,name,stage) VALUES(?,?,?,?,?,?)",
+                         (jid,sid,"tables",doc,name,"queued"))
+        if not cur.rowcount:
+            return None
+        queued = dict(db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone())
+    _dispatch(queued)
+    return {k:v for k,v in queued.items() if k != "session"}
 
 
 def _enqueue(sid, kind, signature, name, temp):
@@ -137,6 +159,10 @@ def _run(row):
         if row["kind"] == "document":
             progress("reading")
             result = asdict(ingest_document(sid, source.read_bytes(), row["name"], progress))
+            if structured_tables.SOCKET and row["name"].lower().endswith(".pdf"):
+                _schedule_tables(sid, result["id"], row["name"])
+        elif row["kind"] == "tables":
+            result = structured_tables.enrich(sid, row["signature"], progress)
         else:
             progress("entities")
             payload = json.loads(source.read_bytes())
@@ -162,7 +188,10 @@ def _run(row):
         pending = target.with_suffix(".pending")
         pending.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
         pending.replace(target)
-        progress("ready")
+        if row["kind"] == "tables":
+            progress("ready", done=result["rows"])
+        else:
+            progress("ready")
     except Exception as exc:
         log.exception("Failed %s job %s", row["kind"], jid)
         progress("error", detail=str(exc) if isinstance(exc, DocumentError) else "Не удалось завершить обработку.")

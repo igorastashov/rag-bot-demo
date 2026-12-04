@@ -76,6 +76,8 @@ export function IndexText({ data, page, source, search, target }) {
       title={'Фрагмент '+seqs.map(x=>x+1).join(' + ')} style={paint(seqs,layer)}
       ref={search && pos===focus ? target:null}>{starts.length>0 && <sup className="chunk-number">{starts.join('·')}</sup>}{content}</mark>;
   })}{unknown.map(c=><section key={c.seq} className="unplaced-chunk"><small>Фрагмент {c.seq+1} · положение в тексте не сохранено</small><div>{c.unplaced}</div></section>)}
+    {!search && (data.table_chunks || []).filter(r=>!page || r.page===page).map(r=>
+      <section key={'table-'+r.seq} className="unplaced-chunk"><small>Строка таблицы · фр. {r.seq+1}</small><div>{r.text}</div></section>)}
     {!rows.length && <p className="reader-location">Для этой страницы в индексе нет фрагментов.</p>}
   </div></>;
 }

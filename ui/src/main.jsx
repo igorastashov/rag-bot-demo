@@ -344,18 +344,25 @@ function App({ initial, newChat }) {
           {fileError && <p className="feedback error" role="alert">{fileError}</p>}
           {documents.length > 0 && (
             <ul className="document-list" aria-label="Загруженные документы">
-              {documents.map(({ id, name, pages, ocr_pages: ocrPages }) => (
+              {documents.map(({ id, name, pages, ocr_pages: ocrPages }) => {
+                const tableJob = jobs.find(j=>j.kind==='tables' && j.document_id===id);
+                return (
                 <li key={id}>
                   <span className="paper" aria-hidden="true" />
                   <div>
                     <button type="button" className="document-name document-open" title={name}
                       onClick={() => read({name, document_id:id, kind:'document'})}>{name}</button>
                     <span className="document-meta">
-                      {['Готово', pages && pages + ' стр.', ocrPages && 'Распознан скан'].filter(Boolean).join(' · ')}
+                      {['Готово', pages && pages + ' стр.', ocrPages && 'Распознан скан',
+                        tableJob?.stage==='ready' && tableJob.done>0 && 'Строк таблиц: '+tableJob.done].filter(Boolean).join(' · ')}
                     </span>
+                    {tableJob && tableJob.stage!=='ready' && <span className="document-meta" role="status">
+                      {tableJob.stage==='error' ? <>Таблицы · <button className="quiet retry" onClick={()=>retryJob(tableJob.id)}>Повторить</button></> :
+                       tableJob.total ? 'Таблицы · стр. '+tableJob.done+' из '+tableJob.total : 'Таблицы в очереди'}
+                    </span>}
                   </div>
                 </li>
-              ))}
+              )})}
             </ul>
           )}
           {hasContent && (

@@ -263,7 +263,10 @@ def run(sid, question, docs, history, trace, k):
                 selected = retrieve(sid, action.query, history, names, sub, k, original_question)
                 hits = [record({**ref, "text": body}) for ref, body in expand_pages(sid, selected)]
                 result = [{"ref": f"S{h['number']}", "document": ids[h["document_id"]], "page": h["page"],
-                           "section": h["section"], "text": h["text"]} for h in hits]
+                           "section": h["section"], "text": h["text"],
+                           **({"format": "Ячейки таблицы: строка | заголовки столбца | значение. "
+                                         "Цитируй нужную строку с заголовками дословно."} if h.get("table_row") else {})}
+                          for h in hits]
                 trace.finish(key, f"Отобрано фрагментов: {len(selected)} · источников в контексте: {len(hits)}",
                              queries=[action.query], hits=hits)
             elif isinstance(action, ReadPage):

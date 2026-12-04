@@ -56,9 +56,19 @@ def _semantic(sid, docs, vectors):
     found = collection.query(query_embeddings=vectors, where={"document_id": {"$in": list(docs)}},
                              n_results=SEARCH_K, include=["metadatas", "distances", "documents"])
     groups = []
-    for metas, scores, texts in zip(found["metadatas"], found["distances"], found["documents"]):
-        groups.append([{"doc": m["document_id"], "seq": m["chunk_index"], "page": m.get("page"),
-                        "body": text, "score": score} for m, score, text in zip(metas, scores, texts)])
+    with passages.index(sid) as db:
+        for metas, scores, texts in zip(found["metadatas"], found["distances"], found["documents"]):
+            hits = []
+            for m, score, text in zip(metas, scores, texts):
+                hit = {"doc":m["document_id"], "seq":m["chunk_index"], "page":m.get("page"),
+                       "body":text, "score":score}
+                if m.get("table_row"):
+                    if not db.execute("SELECT 1 FROM docling_rows WHERE doc=? AND seq=?",
+                                      (hit["doc"],hit["seq"])).fetchone():
+                        continue
+                    hit["table_row"] = True
+                hits.append(hit)
+            groups.append(hits)
     return metric, groups
 
 
@@ -70,6 +80,8 @@ def _ref(hit, names, span, origins, matches=()):
                "channels": sorted({o["channel"] for o in sources}), "origins": sources, "matches": list(matches)}}
     if span:
         ref["span"] = span
+    if hit.get("table_row"):
+        ref["table_row"] = True
     return ref
 
 

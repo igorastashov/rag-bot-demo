@@ -3,10 +3,12 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 import re
 import sqlite3
+import json
 
 from .config import get_settings
 from . import lexical
 
+TABLE_OFFSET = -2
 
 def folder(sid):
     return get_settings().pdf_storage_root.parent / "documents" / sid
@@ -21,6 +23,10 @@ def index(sid):
         db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(
             body, doc UNINDEXED, seq UNINDEXED, page UNINDEXED, start UNINDEXED, stop UNINDEXED)""")
         db.execute("CREATE TABLE IF NOT EXISTS indexed(doc TEXT PRIMARY KEY)")
+        db.execute("""CREATE TABLE IF NOT EXISTS docling_pages(
+            doc TEXT, page INTEGER, rows INTEGER, PRIMARY KEY(doc,page))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS docling_rows(
+            doc TEXT, page INTEGER, seq INTEGER, passage INTEGER, lines TEXT, PRIMARY KEY(doc,seq))""")
         with db:
             yield db
 
@@ -48,6 +54,8 @@ def ensure(sid, documents):
         rows = []
         prior_page, start, end, window = None, 0, 0, 0
         for meta, body in chunks:
+            if meta.get("table_row"):
+                continue
             page = meta.get("page")
             if rows:
                 window = end + 2 if prior_page != page else window + 1800
@@ -113,6 +121,23 @@ def index_words(sid, doc):
         _lexical_index(db, [doc])
 
 
+def publish_table_page(sid, doc, page, first, rows):
+    prepared = [(r["text"], lexical.index_text(r["text"]), lexical.surface_text(r["text"]),
+                 json.dumps(r["lines"], ensure_ascii=False)) for r in rows]
+    with index(sid) as db:
+        if rows:
+            _lexical_index(db, [doc])
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM docling_pages WHERE doc=? AND page=?", (doc,page)).fetchone():
+            return
+        for i,(body,terms,surface,lines) in enumerate(prepared, first):
+            rid = db.execute("INSERT INTO passages(body,doc,seq,page,start,stop) VALUES(?,?,?,?,?,?)",
+                             (body,doc,i,page,TABLE_OFFSET,TABLE_OFFSET)).lastrowid
+            db.execute("INSERT INTO docling_rows VALUES(?,?,?,?,?)", (doc,page,i,rid,lines))
+            db.execute("INSERT INTO lexical_v2(rowid,terms,surface) VALUES(?,?,?)", (rid,terms,surface))
+        db.execute("INSERT INTO docling_pages VALUES(?,?,?)", (doc,page,len(rows)))
+
+
 def bm25(sid, doc_ids, query, limit, phrases=None):
     terms = lexical.query_terms([query]) if isinstance(query, str) else query
     phrases = lexical.exact_phrases([query]) if isinstance(query, str) else phrases or {}
@@ -131,9 +156,11 @@ def bm25(sid, doc_ids, query, limit, phrases=None):
             WHERE lexical_v2 MATCH ? AND p.doc IN ({slots}) ORDER BY score,p.doc,p.seq LIMIT ?
         """, (expression, *doc_ids, limit))]
     for hit in hits:
+        if hit["start"] == TABLE_OFFSET:
+            hit["table_row"] = True
         found = lexical.term_matches(hit["body"], max(0, hit["start"]), terms, phrases)
         hit["matched_terms"] = list(dict.fromkeys(m["term"] for m in found))
-        hit["matches"] = found if hit["start"] >= 0 else []
+        hit["matches"] = found if hit["start"] >= 0 or hit.get("table_row") else []
     return hits
 
 
@@ -199,7 +226,7 @@ def read_document(sid, doc):
     with index(sid) as db:
         chunks = [dict(row) for row in db.execute(
             "SELECT seq, page, start, stop, CASE WHEN start<0 OR stop<=start THEN body END AS unplaced "
-            "FROM passages WHERE doc=? ORDER BY seq", (doc,))]
+            "FROM passages WHERE doc=? AND start!=? ORDER BY seq", (doc,TABLE_OFFSET))]
     for chunk in chunks:
         if chunk["unplaced"] is None:
             del chunk["unplaced"]

@@ -1,8 +1,12 @@
 services:
+  tables:
+    restart: unless-stopped
   app:
     image: ${DROP_RAG_APP_IMAGE:?Set the deployed application image}
     restart: unless-stopped
     depends_on:
+      tables:
+        condition: service_started
       analysis:
         condition: service_started
       neo4j:

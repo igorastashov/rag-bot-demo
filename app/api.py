@@ -133,11 +133,17 @@ def upload_document(sid: str = Depends(owned_session), file: UploadFile | None =
     return job_response(sid, jid, background)
 
 
+class TableMarkRequest(BaseModel):
+    chunk_index: int = Field(ge=0)
+    anchors: list[str] = Field(default_factory=list, max_length=60)
+
+
 class MarkRequest(BaseModel):
     exact_only: bool = False
     graph_span: tuple[int,int] | None = None
     quote_spans: list[tuple[int,int]] = Field(default_factory=list, max_length=60)
     anchors: list[str] = Field(default_factory=list, max_length=60)
+    table_rows: list[TableMarkRequest] = Field(default_factory=list, max_length=30)
     fallback: str = Field(default="", max_length=14000)
     region: Region = "full"
 
@@ -155,8 +161,17 @@ def document_index_marks(document_id: str, page: int, body: IndexMarksRequest, s
     if not re.fullmatch(r"[a-f0-9]{64}", document_id) or page < 1:
         raise HTTPException(404, "Документ не найден.")
     from .index_marks import page_index
+    from .structured_tables import index_marks
     try:
-        return page_index(sid, document_id, page, body.chunk_index, body.channels, body.matches, body.spans, body.search)
+        if not (passages.folder(sid)/document_id/"document.json").is_file():
+            raise FileNotFoundError(document_id)
+        tables = index_marks(sid, document_id, page, body.chunk_index, body.channels, body.matches, body.search)
+        if body.search and tables["chunks"]:
+            return tables
+        native = page_index(sid, document_id, page, body.chunk_index, body.channels, body.matches, body.spans, body.search)
+        for key in ("chunks","marks","mapped","total"):
+            native[key] += tables[key]
+        return native
     except (FileNotFoundError, ValueError, IndexError):
         raise HTTPException(404, "Страница не найдена.")
 
@@ -184,7 +199,16 @@ def page_marks(document_id: str, page: int, body: MarkRequest, sid: str = Depend
             pages = {r["page"] for r in data["chunks"] if 0 <= r["start"] < b and r["stop"] > a}
             graph_excerpt = pages == {page} and 0 <= a < b <= len(data["text"]) and data["text"][a:b] == anchors[0]
         spans = [body.graph_span, *body.quote_spans] if graph_excerpt else body.quote_spans
-        return locate(sid, document_id, page, anchors, body.fallback, body.region, body.exact_only, graph_excerpt, spans)
+        result = locate(sid, document_id, page, anchors, body.fallback, body.region, body.exact_only, graph_excerpt, spans)
+        if body.table_rows:
+            from .structured_tables import row_marks
+            refs = [(r.chunk_index, [a for a in r.anchors if 0 < len(a) <= 4000])
+                    for r in body.table_rows]
+            annotation = row_marks(sid, document_id, page, [(seq,a) for seq,a in refs if a])
+            if annotation:
+                result["marks"].extend(annotation)
+                result["mode"] = "table_cells"
+        return result
     except (FileNotFoundError, ValueError, IndexError):
         raise HTTPException(404, "Страница не найдена.")
 
@@ -205,7 +229,12 @@ def document_text(document_id: str, sid: str = Depends(owned_session)):
     if not re.fullmatch(r"[a-f0-9]{64}", document_id):
         raise HTTPException(404, "Документ не найден.")
     try:
-        return passages.read_document(sid, document_id)
+        document = passages.read_document(sid, document_id)
+        with passages.index(sid) as db:
+            document["table_chunks"] = [dict(r) for r in db.execute(
+                "SELECT t.seq,t.page,p.body AS text FROM docling_rows t JOIN passages p ON p.rowid=t.passage "
+                "WHERE t.doc=? ORDER BY t.seq", (document_id,))]
+        return document
     except FileNotFoundError:
         raise HTTPException(404, "Документ не найден.")
 
