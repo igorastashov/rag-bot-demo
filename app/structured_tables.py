@@ -1,5 +1,6 @@
 """Optional background PDF table enrichment. Original text offsets remain immutable."""
 from collections import Counter
+from contextlib import ExitStack
 from io import BytesIO
 import json
 import os
@@ -12,10 +13,12 @@ import pypdfium2 as pdfium
 
 from . import passages
 from .document_text import DocumentError, _pdfium_lock
+from .table_cache import PageCache, document_hash, worker_identity
 from .vector_store import add_documents
 
 
 SOCKET = os.getenv("DOCLING_SOCKET")
+page_cache = PageCache()
 NUMBER = re.compile(r"^[+−–-]?\d[\d.,%]*$")
 
 
@@ -61,9 +64,15 @@ def enrich(sid, doc, progress):
     passages.ensure(sid, [doc])
     pending = directory / "docling-page.pending"
     count = 0
+    digest = document_hash(original)
     with passages.index(sid) as db:
         finished = dict(db.execute("SELECT page,rows FROM docling_pages WHERE doc=?", (doc,)))
-    with pdfplumber.open(original) as pdf:
+    with ExitStack() as resources, pdfplumber.open(original) as pdf:
+        source = None
+        def close_source():
+            with _pdfium_lock:
+                source.close()
+
         total = len(pdf.pages)
         progress("tables", 0, total)
         for n, page in enumerate(pdf.pages, 1):
@@ -75,14 +84,24 @@ def enrich(sid, doc, progress):
             if staged and staged["page"] == n:
                 rows = staged["rows"]
             else:
-                rows = []
+                generation = worker_identity(SOCKET)
+                key = (generation, digest, n)
+                rows = page_cache.get(key) if generation is not None else None
                 try:
-                    if candidate(page.extract_words()):
-                        with _pdfium_lock, pdfium.PdfDocument(original) as source, pdfium.PdfDocument.new() as single:
-                            single.import_pages(source, [n-1])
-                            output = BytesIO()
-                            single.save(output)
-                        rows = recognized_rows(output.getvalue())
+                    if rows is None:
+                        rows = []
+                        if candidate(page.extract_words()):
+                            progress("tables", n-1, total, f"Распознавание таблиц · стр. {n} из {total}")
+                            with _pdfium_lock, pdfium.PdfDocument.new() as single:
+                                if source is None:
+                                    source = pdfium.PdfDocument(original)
+                                    resources.callback(close_source)
+                                single.import_pages(source, [n-1])
+                                output = BytesIO()
+                                single.save(output)
+                            rows = recognized_rows(output.getvalue())
+                        if generation is not None and generation == worker_identity(SOCKET):
+                            page_cache.put(key, rows)
                 finally:
                     page.close()
                 if rows:
@@ -90,6 +109,8 @@ def enrich(sid, doc, progress):
                     temp.write_text(json.dumps({"page":n,"rows":rows}, ensure_ascii=False), encoding="utf-8")
                     temp.replace(pending)
             first = manifest["chunks"] + count
+            if rows:
+                progress("tables", n-1, total, f"Индексация строк · стр. {n} из {total}")
             for offset in range(0, len(rows), 8):
                 batch = rows[offset:offset+8]
                 metas = [{"document_id":doc, "original_name":manifest["name"], "session_id":sid,

@@ -1,8 +1,9 @@
 ARG PYTHON_BASE=python:3.12-slim
 FROM ${PYTHON_BASE} AS resources
+ARG TABLE_TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 USER root
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 OMP_NUM_THREADS=3 MKL_NUM_THREADS=3
-RUN python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.10.0 torchvision==0.25.0
+RUN python -m pip install --no-cache-dir --index-url "${TABLE_TORCH_INDEX_URL}" torch==2.10.0 torchvision==0.25.0
 RUN python -m pip install --no-cache-dir docling==2.156.0 pdfplumber
 WORKDIR /opt/tables
 COPY models.py .

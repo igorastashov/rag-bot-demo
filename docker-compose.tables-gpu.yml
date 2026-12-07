@@ -1,0 +1,15 @@
+services:
+  tables:
+    image: ${DROP_RAG_TABLES_GPU_IMAGE:-drop-rag-tables:cuda}
+    build:
+      args:
+        TABLE_TORCH_INDEX_URL: https://download.pytorch.org/whl/cu128
+    environment:
+      DOCLING_DEVICE: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
