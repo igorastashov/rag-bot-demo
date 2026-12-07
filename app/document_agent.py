@@ -4,8 +4,8 @@ import logging
 import re
 from time import monotonic
 
-from httpx import TransportError
-from openai import APIConnectionError, InternalServerError
+from httpx import TimeoutException, TransportError
+from openai import APIConnectionError, APITimeoutError, InternalServerError
 from pydantic import Field, ValidationError, create_model
 from typing import Literal
 
@@ -459,6 +459,7 @@ def _run(sid, question, docs, history, trace, k, resume):
             trace.update(planning, python_phase="writing", code=code)
         decision = None
         model_unavailable = False
+        model_timeout = False
         try:
             try:
                 marker = comparisons.ready_marker
@@ -506,13 +507,15 @@ def _run(sid, question, docs, history, trace, k, resume):
                             if direct_python and PythonAnalysis in available else structured(messages, schema))
         except (InternalServerError, TransportError, APIConnectionError, ValidationError, IncompleteStructuredOutput) as exc:
             model_unavailable = not isinstance(exc, (ValidationError,IncompleteStructuredOutput))
+            model_timeout = isinstance(exc, (TimeoutException, APITimeoutError))
             logger.warning("Structured tool selection unavailable", exc_info=True)
             if observations and sources and Finish in available and not needs_plot and monotonic() < deadline:
                 trace.update(planning, detail="Готовим ответ по найденным источникам", code=None, python_phase=None)
                 try:
                     decision = _answer_only(messages[1], choice_schema((Finish,),tool_catalog), goal, "Не удалось получить план. Проверяем уже найденные источники.")
-                except (TransportError, APIConnectionError, InternalServerError):
+                except (TransportError, APIConnectionError, InternalServerError) as fallback_error:
                     model_unavailable = True
+                    model_timeout = isinstance(fallback_error, (TimeoutException, APITimeoutError))
                     logger.warning("Model unavailable during evidence-only answer", exc_info=True)
                 except Exception:
                     logger.warning("Evidence-only answer unavailable", exc_info=True)
@@ -529,7 +532,8 @@ def _run(sid, question, docs, history, trace, k, resume):
                 answer = "Не успел завершить проверку за отведённое время."
                 break
             if model_unavailable:
-                trace.finish(planning, "Сервер модели временно недоступен", outcome="error", reason="model_unavailable")
+                detail = "Модель не ответила за время ожидания" if model_timeout else "Сервер модели временно недоступен"
+                trace.finish(planning, detail, outcome="error", reason="model_timeout" if model_timeout else "model_unavailable")
                 if not sources and not searches and not finalizing:
                     trace.start(key, "Поиск в документах", question, action="search", plan=planning)
                     try:
@@ -544,9 +548,11 @@ def _run(sid, question, docs, history, trace, k, resume):
                             if step.get("parent") == key and step["status"] == "active":
                                 trace.finish(step["id"], "Поиск прерван", outcome="error")
                         trace.finish(key, "Не удалось завершить поиск", outcome="error")
-                answer = "Сервер модели временно недоступен. Повторите вопрос позже."
+                answer = detail + "."
                 if sources:
                     answer += " Сейчас можно открыть найденные фрагменты."
+                elif not remaining:
+                    answer += " Повторите вопрос позже."
                 break
             trace.finish(planning, "Не удалось подготовить параметры следующего действия", outcome="error")
             if index < 2:

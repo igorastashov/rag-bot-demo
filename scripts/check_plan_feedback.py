@@ -178,18 +178,22 @@ def check_disconnected_planner():
     doc = SimpleNamespace(id="manual", name="Manual.txt", pages=None)
     hit = (dict(document_id=doc.id, name=doc.name, page=None, chunk_index=3), "Switch K controls the fan.")
     question = "Which switch controls the fan?"
-    for matches in ([hit], []):
+    for matches, failure, reason, detail in (
+        ([hit], ConnectError("offline"), "model_unavailable", "Сервер модели временно недоступен"),
+        ([], ConnectError("offline"), "model_unavailable", "Сервер модели временно недоступен"),
+        ([hit], ReadTimeout("timed out"), "model_timeout", "Модель не ответила за время ожидания"),
+    ):
         trace = Trace(lambda _: None)
-        with patch.object(document_agent, "structured", side_effect=ConnectError("offline")) as model, \
+        with patch.object(document_agent, "structured", side_effect=failure) as model, \
              patch.object(document_agent, "retrieve", return_value=matches) as search:
             answer, sources = document_agent.run("isolated", question, [doc], [], trace, 5)
         model.assert_called_once()
         search.assert_called_once()
         assert search.call_args.args[:4] == ("isolated", question, [], {doc.id: doc.name})
         assert search.call_args.kwargs == {"local_only": True}
-        assert trace.steps["plan-1"]["detail"] == "Сервер модели временно недоступен"
+        assert trace.steps["plan-1"]["detail"] == detail and trace.steps["plan-1"]["reason"] == reason
         assert "plan-2" not in trace.steps and trace.steps["tool-1"]["action"] == "search"
-        assert "недоступен" in answer and "Switch K" not in answer and "[1]" not in answer
+        assert detail in answer and "Switch K" not in answer and "[1]" not in answer
         assert len(sources) == len(matches) and ("фрагменты" in answer) == bool(sources)
         if sources:
             assert sources[0]["text"] == hit[1] and sources[0]["view"] == "search"
