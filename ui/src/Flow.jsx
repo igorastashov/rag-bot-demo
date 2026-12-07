@@ -5,7 +5,7 @@ const seconds = ms => ms == null ? '' : (ms < 100 ? '< 0,1' : (ms/1000).toLocale
 const caption = text => typeof text === 'string' ? text.replaceAll('—', '-') : text;
 const tools = {search:'Поиск',read_page:'Оригинал',compare_columns:'Сравнение столбцов',calculate:'Калькулятор',python_analysis:'Python',finish:'Подготовка ответа'};
 const toolUses = {search:'найти сведения в документах',read_page:'рассмотреть страницу или её часть',
-  compare_columns:'сопоставить строки двух столбцов PDF',calculate:'выполнить арифметический расчёт',python_analysis:'выполнить код для анализа данных в песочнице',
+  calculate:'выполнить арифметический расчёт',python_analysis:'выполнить код для анализа данных в песочнице',
   finish:'составить ответ и сверить его с источниками'};
 const pythonPhases = {writing:'Модель пишет код',inputs:'Проверяем числа по источникам',running:'Код передан в песочницу',
   done:'Выполнено в песочнице',error:'Попытка не удалась'};
@@ -127,7 +127,7 @@ function RowDetails({ row, steps, renderDetails }) {
         <ul>{s.documents.map((doc,i)=><li key={i}>{doc.файл}{doc.страниц ? ' · '+doc.страниц+' стр.' : ''}</li>)}</ul>
       </details>}
       {firstPlan && <details className="flow-detail"><summary>Инструменты агента</summary>
-        <ul>{catalog.filter(name=>name!=='finish').map(name=><li key={name}>{tools[name]} - {toolUses[name]}</li>)}</ul>
+        <ul>{catalog.filter(name=>name!=='finish' && toolUses[name]).map(name=><li key={name}>{tools[name]} - {toolUses[name]}</li>)}</ul>
         <p>{tools.finish} - {toolUses.finish}.</p></details>}
       {row.children.length > 0 && <details className="flow-detail"><summary>Инструмент поиска</summary>
         <SearchFlow steps={row.children} renderDetails={renderDetails} /></details>}
