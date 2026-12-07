@@ -1,6 +1,7 @@
 """Evaluate bounded numerical Python and draw a chart from the returned series."""
 import ast
 import base64
+from copy import deepcopy
 from decimal import Decimal
 from io import BytesIO
 import json
@@ -28,10 +29,13 @@ FUNCTIONS = {"sum": sum, "min": min, "max": max, "len": len, "round": round, "ab
              "argmin": lambda series: _extreme_index(series, min)}
 ALLOWED = (ast.Module, ast.Assign, ast.Expr, ast.Name, ast.Load, ast.Store, ast.Constant, ast.List,
            ast.Tuple, ast.Subscript, ast.Slice, ast.ListComp, ast.GeneratorExp, ast.comprehension, ast.Call,
-           ast.BinOp, ast.UnaryOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.USub, ast.UAdd, ast.For, ast.AugAssign)
+           ast.BinOp, ast.UnaryOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.USub, ast.UAdd, ast.For, ast.AugAssign,
+           ast.If, ast.IfExp, ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
 
 
 OPERATIONS = {"Add": operator.add, "Sub": operator.sub, "Mult": operator.mul, "Div": operator.truediv}
+COMPARISONS = {"Eq":operator.eq, "NotEq":operator.ne, "Lt":operator.lt, "LtE":operator.le,
+               "Gt":operator.gt, "GtE":operator.ge}
 
 
 def arithmetic(op, left, right):
@@ -44,10 +48,6 @@ def arithmetic(op, left, right):
 
 
 class NumericExpressions(ast.NodeTransformer):
-    def visit_AugAssign(self, node):
-        value = ast.BinOp(ast.Name(node.target.id,ast.Load()),node.op,node.value)
-        return ast.copy_location(ast.Assign([node.target],self.visit(value)),node)
-
     def visit_BinOp(self, node):
         return ast.copy_location(ast.Call(ast.Name("checked_op", ast.Load()),
             [ast.Constant(type(node.op).__name__), self.visit(node.left), self.visit(node.right)], []), node)
@@ -76,6 +76,8 @@ def _grounded(expr, names):
         return _grounded(expr.left, names) or _grounded(expr.right, names)
     if isinstance(expr, ast.UnaryOp):
         return _grounded(expr.operand, names)
+    if isinstance(expr, ast.Compare):
+        return _grounded(expr.left, names) or _grounded(expr.comparators[0], names)
     return False
 
 
@@ -96,10 +98,9 @@ def evaluate(code, values, cells=None, *, plot=None):
         raise ValueError(f"Упростите выражения: допустимо до {MAX_AST_NODES} узлов программы")
     if sum(isinstance(n, (ast.Assign, ast.AugAssign)) for n in nodes) > MAX_ASSIGNMENTS:
         raise ValueError(f"Допустимо до {MAX_ASSIGNMENTS} присваиваний вместе с result")
-    for node in nodes:
-        if isinstance(node, (ast.If, ast.IfExp)) or isinstance(node, ast.comprehension) and node.ifs:
-            line = node.ifs[0].lineno if isinstance(node, ast.comprehension) else node.lineno
-            raise ValueError(f"Строка {line}: if недоступен. Для позиции экстремума используйте argmax(ряд) или argmin(ряд). Индекс с 0, при равенстве первый.")
+    tests = {n.test for n in nodes if isinstance(n, (ast.If,ast.IfExp))}
+    choices = {n.value for n in nodes if isinstance(n,(ast.Assign,ast.AugAssign))}
+    choices.update(v for n in nodes if isinstance(n,ast.IfExp) for v in (n.body,n.orelse))
     reserved = {*FUNCTIONS, "values", "checked_op", "decimal_literal"}
     for n in nodes:
         if not isinstance(n, ALLOWED):
@@ -108,6 +109,15 @@ def evaluate(code, values, cells=None, *, plot=None):
             raise ValueError("Используйте числа документа через values")
         if isinstance(n, ast.Name) and not re.fullmatch("[a-zA-Z][a-zA-Z0-9_]{0,31}", n.id):
             raise ValueError("Используйте простые имена переменных")
+        if isinstance(n, (ast.If, ast.IfExp)):
+            if not isinstance(n.test,ast.Compare) or any(isinstance(c,(ast.For,ast.comprehension)) for c in ast.walk(n)):
+                raise ValueError(f"Строка {n.lineno}: для выбора нужно одно числовое сравнение и ветви без циклов.")
+            if isinstance(n,ast.IfExp) and n not in choices:
+                raise ValueError(f"Строка {n.lineno}: тернарный выбор запишите как значение присваивания.")
+            if isinstance(n,ast.If) and any(not isinstance(s,(ast.Assign,ast.AugAssign,ast.If)) for s in n.body+n.orelse):
+                raise ValueError(f"Строка {n.lineno}: в ветвях допустимы только присваивания и числовой выбор.")
+        if isinstance(n,ast.Compare) and (n not in tests or len(n.ops)!=1 or type(n.ops[0]).__name__ not in COMPARISONS):
+            raise ValueError(f"Строка {n.lineno}: в условии сравните два числа с помощью ==, !=, <, <=, > или >=.")
         if isinstance(n, ast.Assign) and (len(n.targets) != 1 or not isinstance(n.targets[0], ast.Name)
                 or n.targets[0].id in reserved):
             raise ValueError("Можно присваивать только числовым переменным")
@@ -130,44 +140,87 @@ def evaluate(code, values, cells=None, *, plot=None):
         raise ValueError("Разрешён один цикл for x in values.")
     dependent = {"values"}
     grounded = {"values"}
-    def dependency(stmt):
-        if isinstance(stmt,ast.For):
-            dependent.add(stmt.target.id)
-            grounded.add(stmt.target.id)
-            for inner in stmt.body:
-                dependency(inner)
-            return
-        if not isinstance(stmt,(ast.Assign,ast.AugAssign)):
-            raise ValueError("Используйте присваивания и итоговый result")
-        name = stmt.targets[0].id if isinstance(stmt,ast.Assign) else stmt.target.id
-        uses_inputs = any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in dependent
-                          for n in ast.walk(stmt.value))
-        if uses_inputs or (isinstance(stmt,ast.AugAssign) and name in dependent):
-            dependent.add(name)
-        else:
-            dependent.discard(name)
-        if _grounded(stmt.value, grounded) or (isinstance(stmt, ast.AugAssign) and name in grounded):
-            grounded.add(name)
-        else:
-            grounded.discard(name)
-    for stmt in tree.body:
-        dependency(stmt)
+    scope = {"__builtins__": {}, **FUNCTIONS, "values": tuple(values), "decimal_literal": Decimal, "checked_op": arithmetic}
+    programs, observed = {}, {}
+
+    def number_expression(expr):
+        if expr not in programs:
+            arithmetic_tree = NumericExpressions().visit(deepcopy(expr))
+            programs[expr] = compile(ast.fix_missing_locations(ast.Expression(arithmetic_tree)), "<analysis>", "eval")
+        return eval(programs[expr], scope)
+
+    def test_choice(test):
+        left, right = number_expression(test.left), number_expression(test.comparators[0])
+        if type(left) not in (int, float, Decimal) or type(right) not in (int, float, Decimal):
+            raise ValueError(f"Строка {test.lineno}: условие сравнивает два числа")
+        a, b = _numbers([left,right])
+        return COMPARISONS[type(test.ops[0]).__name__](Decimal(a),Decimal(b))
+
+    def uses(expr, names):
+        return any(isinstance(n,ast.Name) and isinstance(n.ctx,ast.Load) and n.id in names for n in ast.walk(expr))
+
+    def execute(block, control=False, grounded_control=False):
+        for stmt in block:
+            try:
+                if isinstance(stmt, ast.If):
+                    condition = control or uses(stmt.test, dependent)
+                    confirmed = grounded_control or _grounded(stmt.test, grounded)
+                    execute(stmt.body if test_choice(stmt.test) else stmt.orelse, condition, confirmed)
+                    # Keeping an earlier value when a conditional write is skipped
+                    # also depends on the condition. Never introduce an undefined name.
+                    written = {n.id for n in ast.walk(stmt) if isinstance(n,ast.Name) and isinstance(n.ctx,ast.Store)}
+                    if condition:
+                        dependent.update(written.intersection(scope))
+                    if confirmed:
+                        grounded.update(written.intersection(scope))
+                    continue
+                if isinstance(stmt, ast.For):
+                    variable = stmt.target.id
+                    for value in values:
+                        scope[variable] = value
+                        dependent.add(variable)
+                        grounded.add(variable)
+                        execute(stmt.body, control, grounded_control)
+                    continue
+                if not isinstance(stmt,(ast.Assign,ast.AugAssign)):
+                    raise ValueError("Используйте присваивания и итоговый result")
+                augmented = isinstance(stmt,ast.AugAssign)
+                name = stmt.target.id if augmented else stmt.targets[0].id
+                expr = stmt.value
+                from_condition, grounded_condition = control, grounded_control
+                while isinstance(expr,ast.IfExp):
+                    from_condition |= uses(expr.test, dependent)
+                    grounded_condition |= _grounded(expr.test, grounded)
+                    expr = expr.body if test_choice(expr.test) else expr.orelse
+                value = number_expression(expr)
+                if augmented:
+                    if name not in scope:
+                        raise ValueError(f"Переменная {name} ещё не задана")
+                    value = arithmetic(type(stmt.op).__name__, scope[name], value)
+                is_dependent = from_condition or uses(expr, dependent) or (augmented and name in dependent)
+                is_grounded = grounded_condition or _grounded(expr, grounded) or (augmented and name in grounded)
+                scope[name] = value
+                if is_dependent:
+                    dependent.add(name)
+                else:
+                    dependent.discard(name)
+                if is_grounded:
+                    grounded.add(name)
+                else:
+                    grounded.discard(name)
+                if cells is not None:
+                    try:
+                        observed[stmt] = {"line":stmt.lineno,"name":name,"values":_numbers(value)}
+                    except ValueError:
+                        observed.pop(stmt, None)
+            except (NameError, TypeError, IndexError, ArithmeticError) as exc:
+                raise ValueError(f"Строка {stmt.lineno}: {exc}. Доступно входных значений: {len(values)}, индексы 0–{len(values)-1}.") from exc
+
+    execute(tree.body)
     if "result" not in dependent:
         raise ValueError("Результат должен зависеть от входных значений")
-    scope = {"__builtins__": {}, **FUNCTIONS, "values": tuple(values), "decimal_literal": Decimal, "checked_op": arithmetic}
-    for stmt in ast.fix_missing_locations(NumericExpressions().visit(tree)).body:
-        try:
-            exec(compile(ast.Module([stmt], []), "<analysis>", "exec"), scope)
-        except (NameError, TypeError, IndexError, ArithmeticError, ValueError) as exc:
-            raise ValueError(f"Строка {stmt.lineno}: {exc}. Доступно входных значений: {len(values)}, индексы 0–{len(values)-1}.") from exc
-        assignments = stmt.body if isinstance(stmt,ast.For) else [stmt]
-        for assignment in assignments if cells is not None else ():
-            name = assignment.targets[0].id
-            try:
-                values_at_line = _numbers(scope[name])
-            except ValueError:
-                continue
-            cells.append({"line":assignment.lineno,"name":name,"values":values_at_line})
+    if cells is not None:
+        cells.extend(observed.values())
     if plot is not None:
         field = "chart_values" if "chart_values" in scope else "result"
         if field not in grounded:

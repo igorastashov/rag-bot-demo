@@ -49,9 +49,10 @@ def _literal_inputs(code, inputs, rows, question, unit):
     except SyntaxError:
         return  # The worker returns its usual line/column diagnostic.
     for node in ast.walk(tree):
-        if isinstance(node, (ast.If, ast.IfExp)) or isinstance(node, ast.comprehension) and node.ifs:
-            line = node.ifs[0].lineno if isinstance(node, ast.comprehension) else node.lineno
-            raise ValueError(f"Строка {line}: if недоступен. Для позиции экстремума используйте argmax(ряд) или argmin(ряд). Индекс с 0, при равенстве первый.")
+        if isinstance(node, ast.comprehension) and node.ifs:
+            raise ValueError(f"Строка {node.ifs[0].lineno}: фильтр внутри генератора недоступен. Используйте числовой выбор в присваивании.")
+        if isinstance(node,(ast.If,ast.IfExp)) and (not isinstance(node.test,ast.Compare) or len(node.test.ops)!=1):
+            raise ValueError(f"Строка {node.lineno}: условие должно содержать одно сравнение двух чисел.")
     parents = {child:parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
     def integer_indices(expr):
         if isinstance(expr, ast.Constant) and type(expr.value) is int:
@@ -64,6 +65,7 @@ def _literal_inputs(code, inputs, rows, question, unit):
     # Only the integer offsets and slice bounds themselves are structural.
     index_literals = {part for sub in ast.walk(tree) if isinstance(sub,ast.Subscript)
                       for part in integer_indices(sub.slice)}
+    thresholds = _comparison_constants(tree, parents, index_literals)
     checked = {}
     for i, value in enumerate(inputs):
         checked.setdefault(Decimal(value), []).append(i)
@@ -110,7 +112,7 @@ def _literal_inputs(code, inputs, rows, question, unit):
         if (type(atom.value) is int and isinstance(parent,ast.Call) and isinstance(parent.func,ast.Name)
                 and parent.func.id=="round" and len(parent.args)==2 and parent.args[1] is expr):
             continue
-        if number in (0,1,-1):
+        if number in (0,1,-1) and atom not in thresholds:
             continue
         if number in factors:
             if scales_data(expr):
@@ -132,6 +134,72 @@ def _literal_inputs(code, inputs, rows, question, unit):
                                   "Укажите величину из документа или вопроса в points и используйте values[i]. "
                                   "Коэффициент из процента вычислите из этого входа.")
         rows[indices[0]].setdefault("code_literals",[]).append({"line":atom.lineno,"value":str(number)})
+
+
+def _comparison_constants(tree, parents, indices):
+    """Distinguish a position in a bounded sequence from a threshold on a measurement."""
+    writes, reads = {}, {}
+    for node in ast.walk(tree):
+        if not isinstance(node,ast.Name):
+            continue
+        if isinstance(node.ctx,ast.Load):
+            reads.setdefault(node.id,[]).append(node)
+        else:
+            parent = parents[node]
+            writes.setdefault(node.id,[]).append(parent.value if isinstance(parent,ast.Assign) else None)
+
+    def bounded(expr):
+        return isinstance(expr,ast.Constant) and type(expr.value) is int and 0 <= expr.value < 32
+
+    positions = set()
+    def known_position(expr):
+        return ((isinstance(expr,ast.Call) and isinstance(expr.func,ast.Name) and expr.func.id in ("argmin","argmax"))
+                or isinstance(expr,ast.Name) and expr.id in positions)
+
+    def choices(expr):
+        if isinstance(expr,ast.IfExp):
+            yield from choices(expr.body)
+            yield from choices(expr.orelse)
+        else:
+            yield expr
+
+    for name,expressions in writes.items():
+        # A manually picked integer can be an index only when its consumers
+        # actually use it as an index, not as a reported empirical quantity.
+        used = reads.get(name,[])
+        offsets = [v for expr in expressions for v in choices(expr)]
+        if used and all(isinstance(parents[n],ast.Subscript) and parents[n].slice is n for n in used) and all(bounded(v) for v in offsets):
+            indices.update(offsets)
+            positions.add(name)
+    while True:
+        found = {name for name,exprs in writes.items() if name not in positions and all(
+            known_position(v) for expr in exprs for v in choices(expr))}
+        if not found:
+            break
+        positions.update(found)
+
+    def literals(expr, visited):
+        if isinstance(expr,ast.UnaryOp):
+            yield from literals(expr.operand, visited)
+        elif isinstance(expr,ast.Constant):
+            yield expr
+        elif isinstance(expr,ast.Name) and expr.id not in visited:
+            visited.add(expr.id)
+            for value in writes.get(expr.id,[]):
+                for v in choices(value):
+                    yield from literals(v, visited)
+
+    thresholds = set()
+    for cond in ast.walk(tree):
+        if not isinstance(cond,ast.Compare) or len(cond.comparators)!=1:
+            continue
+        left, right = cond.left, cond.comparators[0]
+        for value,other in ((left,right),(right,left)):
+            if known_position(other) and bounded(value):
+                indices.add(value)
+            else:
+                thresholds.update(literals(value, set()))
+    return thresholds
 
 
 def available():

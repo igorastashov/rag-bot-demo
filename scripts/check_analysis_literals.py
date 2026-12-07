@@ -39,11 +39,25 @@ def check():
     checked("result = values[argmax(values[:2])]")
     for code in ("if values[0] > values[1]:\n    position = 2\nresult = values[position]",
                  "position = 2 if values[0] > values[1] else 0\nresult = values[position]",
-                 "result = [v for v in values if v > 2]"):
+                 "index = argmin(values)\ncopy = index\nresult = values[0] if copy == 2 else values[1]"):
+        checked(code)
+    for code in ("result = values[0] if values[0] > 2 else values[1]",
+                 "position = values[0]\nresult = values[0] if position == 2 else values[1]",
+                 "position = argmax(values)\nposition = values[0]\nresult = values[0] if position == 2 else values[1]",
+                 "threshold = 1\nlimit = threshold\nresult = values[0] if values[1] > limit else values[2]",
+                 "result = values[0] if values[1] <= 0 else values[2]"):
+        try:
+            checked(code)
+        except UnsourcedNumber:
+            pass
+        else:
+            raise AssertionError(code)
+    assert checked("result = values[0] if values[0] > 35 else values[1]")[1]["code_literals"][0]["value"] == "35"
+    for code in ("result = [v for v in values if v > 2]", "result = 1 if values else 2"):
         try:
             checked(code)
         except ValueError as exc:
-            assert not isinstance(exc, UnsourcedNumber) and "if" in str(exc) and "argmax" in str(exc), exc
+            assert not isinstance(exc, UnsourcedNumber), exc
         else:
             raise AssertionError(code)
     try:

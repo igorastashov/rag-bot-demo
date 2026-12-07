@@ -76,6 +76,31 @@ def check():
             assert "от 1 до 32" in str(exc), exc
         else:
             raise AssertionError(arg)
+    # Only the chosen assignment executes. Data may control a numeric category
+    # even when the category itself is represented by a zero or one.
+    for code,expected in [
+        ("if values[0] < values[1]:\n    result=1\nelse:\n    result=values[0]/0","1"),
+        ("result = 1 if values[0] > values[1] else 0","0"),
+        ("result=0\nif values[0] > values[1]:\n    result=values[2]","0"),
+        ("result = values[2] if 0 < 1 else values[0]/0","2"),
+        ("pick=0\nif values[0] < values[1]:\n    pick += values[2]\nresult=pick","2")]:
+        assert worker.main({**indexed,"code":code})["values"] == [expected]
+    invalid_choices = [
+        ("result = 0 if 0 < 1 else values[0]", "зависеть"),
+        ("if 2 < 1:\n    result=values[0]\nelse:\n    result=0", "зависеть"),
+        ("if values == values:\n    result=values[0]", "два числа"),
+        ("if values[0] < values[1] < values[2]:\n    result=values[0]", "два числа"),
+        ("if values[0] < values[1]:\n    for x in values:\n        result=x", "без циклов"),
+        ("if values[0] > values[1]:\n    values=0\nelse:\n    result=values[0]", "присваивать"),
+        ("if values[0] < values[1]:\n    result=values[0]\nelse:\n"+"    result=values[1]\n"*40, "40"),
+    ]
+    for code,error in invalid_choices:
+        try:
+            worker.main({**indexed,"code":code})
+        except ValueError as exc:
+            assert error in str(exc), exc
+        else:
+            raise AssertionError(code)
     code = grouped_program()
     labels = [f"Измерительная станция {i+1}, изменение после повторной калибровки" for i in range(8)]
     data = {"code":code, "values":[str(n) for n in range(24)], "labels":[str(i) for i in range(24)],

@@ -61,6 +61,18 @@ def check(live_repair=False):
     paired = PythonAnalysis(points=samples, code=code, unit="", chart="none", title="Сравнить замеры")
     answers = analyze(paired,[{"text":"\n".join(p["quote"] for p in samples)}],{},"Сопоставь относительное изменение и резерв.")
     assert answers["values"] == ["1","117","3","99"]
+    # Reverse the ordering rule to exercise the last branch for the minimum
+    # and the middle branch for the first tied maximum, using the same evidence.
+    prefix = code[:code.index("result = ")]
+    for name,expected in [("leader","117"),("lowest","99")]:
+        choose = (f"if {name} == 0:\n    picked = reserve[0]\n"
+                  f"elif {name} == 1:\n    picked = reserve[1]\n"
+                  f"elif {name} == 2:\n    picked = reserve[2]\n"
+                  "else:\n    picked = reserve[3]\nresult = picked")
+        branch = paired.model_copy(update={"code":prefix+choose})
+        record = analyze(branch,[{"text":"\n".join(p["quote"] for p in samples)}],{},"Сопоставь изменения.")
+        assert record["values"] == [expected]
+        assert [c["values"] for c in record["cells"] if c["name"]=="picked"] == [[expected]]
     series = run_python("result = 0\nfor x in values:\n    result += x",chart="none",result_labels=[])
     assert series["values"] == ["67"] and series["cells"][-1]["values"] == ["67"]
     assert run_python("result = sum(v / 2 for v in values)",chart="none",result_labels=[])["values"]==["33.5"]
