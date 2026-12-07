@@ -54,10 +54,12 @@ export function AnalysisFigures({ steps = [], sources = [], onSource }) {
     return <figure className="analysis-figure" key={s.id}>
       <img alt={a.title} src={'data:image/png;base64,' + a.png} />
       <figcaption><details><summary>Значения и источники</summary>
-        <table><thead><tr><th>Показатель</th><th>Исходное</th><th>{a.unit || 'Результат'}</th></tr></thead>
+        <table><thead><tr><th>Результат</th><th>{a.unit || 'Значение'}</th></tr></thead>
+          <tbody>{a.values.map((v,i)=><tr key={i}><th>{a.labels?.[i] || (a.values.length===a.operands.length ? a.operands[i].label : a.title)}</th><td>{v}</td></tr>)}</tbody></table>
+        <table><thead><tr><th>Исходные данные</th><th>В источнике</th></tr></thead>
           <tbody>{a.operands.map((op,i) => {const refs = op.sources || (/^S\d+$/.test(op.ref) ? [Number(op.ref.slice(1))] : []);
             return <tr key={i}><th>{op.label}</th><td>{op.value} {refs.filter(n=>sources[n-1]).map(n=>
-              <button key={n} className="source-link" onClick={()=>onSource(sources[n-1])}>[{n}]</button>)}</td><td>{a.values[i]}</td></tr>;
+              <button key={n} className="source-link" onClick={()=>onSource(sources[n-1])}>[{n}]</button>)}</td></tr>;
           })}</tbody></table></details>
         <a className="source-link" download="analysis.png" href={'data:image/png;base64,'+a.png}>Скачать PNG</a>
       </figcaption></figure>;
@@ -130,7 +132,15 @@ function RowDetails({ row, steps, renderDetails }) {
         <ul>{catalog.filter(name=>name!=='finish' && toolUses[name]).map(name=><li key={name}>{tools[name]} - {toolUses[name]}</li>)}</ul>
         <p>{tools.finish} - {toolUses.finish}.</p></details>}
       {row.children.length > 0 && <details className="flow-detail"><summary>Инструмент поиска</summary>
-        <SearchFlow steps={row.children} renderDetails={renderDetails} /></details>}
+        {row.children.some(child=>child.search_group) ?
+          [...new Set(row.children.map(child=>child.search_group))].map(group=>{
+            const stages = row.children.filter(child=>child.search_group===group);
+            return <details key={group} className="flow-detail"><summary>{stages[0].search_target}</summary>
+              <SearchFlow steps={stages} renderDetails={renderDetails}/></details>;
+          }) : <SearchFlow steps={row.children} renderDetails={renderDetails}/>}</details>}
+      {s.evidence?.length>0 && <details className="flow-detail"><summary>Что нашли по каждому запросу</summary>
+        {s.evidence.map((entry,i)=><div key={i}><strong>{entry.query}</strong>
+          {entry.quotes.length ? <ul>{entry.quotes.map((p,j)=><li key={j}>{p.описание} · «{p.цитата}»</li>)}</ul> : <p>Точная цитата пока не найдена.</p>}</div>)}</details>}
       {data && ['search','read_page','compare_columns'].includes(row.tool) ? <details className="flow-detail">
         <summary>{row.tool==='search'?'Результат поиска':'Прочитанная страница'}</summary>{renderDetails(s)}</details> : null}
       {row.unfinished?.length > 0 && <details className="flow-detail"><summary>Невыполненные пункты</summary><TaskList items={row.unfinished.map(r=>r.task)}/></details>}
@@ -229,7 +239,8 @@ export function FlowView({ steps = [], live, renderDetails }) {
   const finished = steps.find(s=>s.id==='answer');
   const activeTitle = pythonPhases[active?.python_phase] || (active && /(?:^|-)vectors$/.test(active.id) ? 'По смыслу' : active?.title);
   const status = live ? (activeTitle || (finished ? 'Сохраняем ответ' : rows.length ? 'Продолжаем работу' : 'Принимаем вопрос')) :
-    (finished?.outcome==='partial' ? (steps.some(s=>s.reason==='model_unavailable') ? 'Модель недоступна' : 'Завершено с ограничениями') : 'Завершено');
+    (finished?.outcome==='partial' ? (steps.some(s=>s.id==='pause' && s.resumable) ? 'Можно продолжить' :
+      steps.some(s=>s.reason==='model_unavailable') ? 'Модель недоступна' : 'Завершено с ограничениями') : 'Завершено');
   return <section className={'trace'+(live?' live':'')} aria-label="Ход поиска">
     <header className="flow-heading">
       <button className="flow-disclosure" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>

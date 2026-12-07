@@ -38,6 +38,79 @@ print(json.dumps(rows))
     )
 
 
+def units(container):
+    code = """
+from app.agent_tools import Calculate, Operand, _operand, calculate
+from decimal import Decimal
+def resolve(text, quote, value, scale="printed", metadata=None):
+    src = {"text":text, "document_id":"independent", **(metadata or {})}
+    amount, proof = _operand(Operand(ref="S1",quote=quote,value=value,scale=scale), [src], {}, "")
+    field = src[proof["field"]]
+    assert field[proof["start"]:proof["stop"]] == proof["quote"]
+    assert Decimal(proof["input_value"]) == amount and proof["doc_id"] == "independent"
+    if "scale_quote" in proof:
+        heading = proof["scale_quote"]
+        assert field[heading["start"]:heading["stop"]] == heading["quote"]
+    return amount,proof
+
+for printed, target, base in [
+    ("2.73 billion EUR","2.73",2730000000),
+    ("(1,26) миллиона литров","(1,26)",-1260000),
+    ("7,8 тыс. наблюдений","7800",7800),
+    ("1 089,35 млн руб.","1089350000",1089350000),
+    ("0,0042 трлн рублей","0,0042",4200000000),
+]:
+    result,proof=resolve(printed,printed,target,"base")
+    assert result==base and proof["value"] in printed
+
+row = "Клён | Счётчик (тыс. экземпляров) | 7,8"
+assert resolve(row,row,"7800",metadata={"table_row":True})[0]==7800
+assert resolve("","Смена | 0,85 млн","850000",metadata={"kind":"page","table":"Смена | 0,85 млн","layout":""})[0]==850000
+for body,quote,value in [
+    ("А: 2 млн. Б: 2 тыс.","2","2000000"),
+    ("Насос: 4,25 литра. Резерв: 6 млн л.","Насос: 4,25 литра","4250000"),
+    ("100 тыс. руб.","100 млн руб.","100000000"),
+    ("Баланс (7,6) млн","7,6","7600000"),
+    ("Медный блок 15 кг","Медный блок 15 кг","15000"),
+    ("Шкаф 5 | Единицы | 2","2","2000000"),
+    ("2 million 400 thousand","2 million","2000000"),
+    ("1 млн руб./тыс. чел.","1 млн руб./тыс. чел.","1000000"),
+]:
+    try: resolve(body,quote,value)
+    except ValueError: pass
+    else: raise AssertionError((body,quote,value))
+
+pair = Calculate(operation="subtract",unit="млн литров",
+    left=Operand(ref="S1",quote="Резерв 4 млн литров",value="4"),
+    right=Operand(ref="S1",quote="Брак 700 тыс. литров",value="700"))
+result=calculate(pair,[{"text":"Резерв 4 млн литров. Брак 700 тыс. литров."}],{},"")
+assert result["value"]=="3.3" and Decimal(result["operands"][1]["input_value"])==Decimal(".7")
+foreign = Calculate(operation="add",unit="EUR",left=Operand(ref="S1",quote="3 million EUR",value="3"),
+                    right=Operand(ref="S1",quote="4 billion USD",value="4"))
+try: calculate(foreign,[{"text":"3 million EUR. 4 billion USD."}],{},"")
+except ValueError: pass
+else: raise AssertionError("different currencies added")
+
+layout = "\\n".join(("     Observation volume, thousands of samples",
+                     "     Channel             2019       2024     Change, %",
+                     "     Quartz               1.6        2.4        50.0"))
+meta = {"kind":"page","layout":layout}
+value,proof=resolve("","2.4","2400",metadata=meta)
+assert value==2400 and proof["column_quote"]["quote"].endswith("2024")
+for bad in [layout.replace("     Observation","                     Observation"),
+            layout.replace("thousands of samples","millions of samples"),layout.replace("Quartz","Mix, %")]:
+    try: resolve("","2.4","2400",metadata={"kind":"page","layout":bad})
+    except ValueError: pass
+    else: raise AssertionError(bad)
+try: resolve("","50.0","50000",metadata=meta)
+except ValueError: pass
+else: raise AssertionError("percent column was scaled as an amount")
+print("Verified exact printed operands, scales, citations, table cells and mixed-magnitude addition.")
+"""
+    print(execute(container,code,b"").strip())
+    return True
+
+
 def ruled(rows):
     from reportlab.pdfgen import canvas
     buf = BytesIO()
@@ -81,5 +154,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--container", default="drop-rag-workspace")
     args = parser.parse_args()
-    outcomes = [numbers(args.container), tables(args.container)]
+    outcomes = [numbers(args.container), units(args.container), tables(args.container)]
     raise SystemExit(0 if all(outcomes) else 1)

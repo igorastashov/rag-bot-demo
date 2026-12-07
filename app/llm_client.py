@@ -2,15 +2,39 @@ from typing import Iterable
 import logging
 import re
 from time import monotonic
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import httpx
 from openai import InternalServerError, OpenAI
 from pydantic_core import from_json
 
-from .config import get_settings
+from .config import ANALYSIS_CODE_CHARS, get_settings
 
 
 logger = logging.getLogger(__name__)
+_deadline = ContextVar("document_model_deadline", default=None)
+
+
+@contextmanager
+def model_budget(seconds):
+    token = _deadline.set(monotonic()+seconds)
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
+def _timeout(value):
+    end = _deadline.get()
+    if end is None:
+        return value
+    left = end-monotonic()
+    if left <= 0:
+        raise httpx.ReadTimeout("Истёк бюджет времени исследования.")
+    return min(value if value is not None else 100, left)
+
+
 _settings = get_settings()
 _client = OpenAI(
     base_url=_settings.llm_base_url,
@@ -25,7 +49,7 @@ class IncompleteStructuredOutput(ValueError):
 def structured(messages, schema, max_tokens=3000, *, on_code=None, timeout=None):
     started = monotonic()
     for limit in (max_tokens, min(7500,max_tokens*2+128)):
-        remaining = None if timeout is None else timeout - (monotonic()-started)
+        remaining = _timeout(None if timeout is None else timeout - (monotonic()-started))
         if remaining is not None and remaining <= 0:
             break
         try:
@@ -56,10 +80,12 @@ def _structured(messages, schema, max_tokens, *, on_code, timeout):
             raise IncompleteStructuredOutput("Исчерпан лимит вывода.")
         return schema.model_validate_json(choice.message.content or "")
     content, shown, last = "", "", 0
-    stream = _client.with_options(timeout=httpx.Timeout(40, connect=8), max_retries=0).chat.completions.create(
+    wait = min(timeout,40) if timeout is not None else 40
+    stream = _client.with_options(timeout=httpx.Timeout(wait, connect=min(8,wait)), max_retries=0).chat.completions.create(
         **request, stream=True)
     with stream as chunks:
         for chunk in chunks:
+            _timeout(None)
             if not chunk.choices:
                 continue
             content += chunk.choices[0].delta.content or ""
@@ -74,9 +100,9 @@ def _structured(messages, schema, max_tokens, *, on_code, timeout):
                 partial = from_json(content, allow_partial="trailing-strings")
             except ValueError:
                 continue
-            action = partial.get("function") if isinstance(partial, dict) else None
+            action = partial.get("function",partial) if isinstance(partial, dict) else None
             code = action.get("code") if isinstance(action, dict) else None
-            if isinstance(code, str) and 0 < len(code) <= 1400 and code != shown:
+            if isinstance(code, str) and 0 < len(code) <= ANALYSIS_CODE_CHARS and code != shown:
                 shown = code
                 on_code(code)
     return schema.model_validate_json(content)
@@ -114,6 +140,7 @@ def chat(
         temperature,
     )
 
+    timeout = _timeout(timeout)
     client = _client if timeout is None else _client.with_options(timeout=timeout, max_retries=0)
     response = client.chat.completions.create(
         model=_settings.llm_model_name,

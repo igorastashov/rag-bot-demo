@@ -85,6 +85,44 @@ def _ref(hit, names, span, origins, matches=()):
     return ref
 
 
+def _select_context(reranked, fused, candidates, k):
+    """Keep the leading cross-encoder hit and an independent leading fusion result.
+
+    Paged text expands to page context. Unpaged text and extracted table rows
+    remain separate passages, even if several rows cite one physical page.
+    """
+    def unit(key):
+        hit = candidates[key]
+        if hit.get("page") is not None and not hit.get("table_row"):
+            return (hit["doc"], "page", hit["page"])
+        return (hit["doc"], "chunk", hit["seq"])
+
+    if not reranked or k <= 0:
+        return {}
+    if len(reranked) <= k:
+        return dict.fromkeys(reranked, "rank")
+    first = reranked[0]
+    chosen = {first: "rank"}
+    covered = {unit(first)}
+    for key in fused[:k]:
+        if k > 1 and unit(key) not in covered:
+            chosen[key] = "fusion"
+            covered.add(unit(key))
+            break
+    for key in reranked:
+        if len(chosen) == k:
+            break
+        if unit(key) not in covered:
+            chosen[key] = "coverage"
+            covered.add(unit(key))
+    for key in reranked:
+        if len(chosen) == k:
+            break
+        chosen.setdefault(key, "rank")
+    # Present the retained passages in cross-encoder order.
+    return {key: chosen[key] for key in reranked if key in chosen}
+
+
 def retrieve(sid, question, history, names, trace, k, original_question=None, *, local_only=False):
     trace.start("queries", "Поисковые формулировки", "Используем исходный вопрос" if local_only else "Подбираем варианты вопроса")
     queries = [question]
@@ -188,12 +226,14 @@ def retrieve(sid, question, history, names, trace, k, original_question=None, *,
             shortlist = sorted(shortlist, key=lambda key: -logits[key])
         except Exception:
             log.warning("Cross-encoder unavailable", exc_info=True)
-            note = " · сохранён исходный порядок"
-    selected = shortlist[:k]
+            note = " · позиции по объединённой выдаче"
+    selected = _select_context(shortlist, ranked[:RERANK_K], candidates, k)
+    selected_positions = {key: i for i, key in enumerate(selected, 1)}
     trace.finish("rerank", f"Отобрано {len(selected)} из {len(shortlist)}{note}",
                  metric="cross_encoder" if logits else "rrf", device=device,
                  model=reranker.MODEL if logits else None,
                  hits=[{**merged[key], "rrf_rank": rrf_positions[key], "rank": i, "selected": key in selected,
+                        **({"selection_rank": selected_positions[key], "selection_reason": selected[key]} if key in selected else {}),
                         **({"score": logits[key]} if key in logits else {"score": weights[key]})}
                        for i, key in enumerate(shortlist, 1)])
     selected_hits = [candidates[key] for key in selected]

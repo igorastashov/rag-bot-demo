@@ -8,17 +8,31 @@ from typing import ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field, create_model, field_validator, model_validator
 from sgr_agent_core.next_step_tool import NextStepToolsBuilder
 
+from .config import ANALYSIS_CODE_CHARS
 from .page_evidence import Region
+from .quantity_units import PREFIX, currency, layout_prefix, printed_prefix, prefix_exponent
 
 
 class Schema(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("quote", mode="before", check_fields=False)
+    @classmethod
+    def compact_quote_spacing(cls, value):
+        return " ".join(value.split()) if isinstance(value,str) else value
+
+
+class SearchTarget(Schema):
+    document: str = Field(pattern=r"^(D[1-9]\d*|all)$", description="Document alias from the catalogue, or all if unknown.")
+    query: str = Field(min_length=1, max_length=400, description="One independent lookup: subject, measure and applicable periods.")
 
 
 class Search(Schema):
     """Find document passages using semantic and lexical retrieval."""
     tool_name: ClassVar[str] = "search"
     query: str = Field(min_length=1, max_length=700)
+    targets: list[SearchTarget] = Field(default_factory=list, max_length=8,
+        description="For a compound task, list independent lookups together. Use a separate target for each document and distinct measure. Leave empty for a simple lookup.")
 
 
 class ReadPage(Schema):
@@ -32,8 +46,9 @@ class ReadPage(Schema):
 
 class Operand(Schema):
     ref: str = Field(description="S1 etc for a source, C1 etc for prior result, Q for a number in the user's question")
-    quote: str = Field(min_length=1, max_length=320, description="Exact short quote with the operand as printed")
-    value: str = Field(description="Exact printed numeric token, including grouping, sign or parentheses")
+    quote: str = Field(default="", max_length=320, description="Exact excerpt for S, C or Q. For a registered input such as S2.1 leave empty.")
+    value: str = Field(default="", max_length=60, description="Printed token including sign. For a registered input such as S2.1 leave empty.")
+    scale: Literal["printed","base"] = Field(default="printed", description="printed keeps the printed scale. base applies the quoted thousand/million/billion/trillion multiplier once. Use for comparable inputs in base units.")
 
 
 class MissingOperand(ValueError):
@@ -42,7 +57,8 @@ class MissingOperand(ValueError):
     def __init__(self, operand):
         self.operand = operand
         super().__init__(f"Значение {operand.value} в {operand.ref} отсутствует либо неоднозначно. "
-                         "Откройте исходную страницу с полной строкой или найдите другой фрагмент.")
+                         "Укажите в value напечатанное число, в quote дословно скопируйте подпись, число и единицу. "
+                         "Для пересчёта тысяч или миллионов в единицы используйте scale=base.")
 
 
 class Calculate(Schema):
@@ -96,15 +112,29 @@ class PythonAnalysis(Schema):
     """Run local numerical Python over a cited series and optionally plot its result."""
     tool_name: ClassVar[str] = "python_analysis"
     points: list[DataPoint] = Field(min_length=1, max_length=32)
-    code: str = Field(min_length=1, max_length=1400, description="Numeric assignments over values only; no imports, strings, loops or dicts. Index values directly. To compare adjacent pairs: result = [values[1]-values[0], values[3]-values[2]].")
+    code: str = Field(min_length=1, max_length=ANALYSIS_CODE_CHARS, description="Plain numeric Python using tuple values in points order. Up to 40 assignments. End with result = expression. Use values[0], sum(values), slices, mean, round, and at most one for x in values loop with numeric assignments. Inputs with scale=base are already converted. No Markdown, imports, points, dicts or print.")
+    result_labels: list[str] = Field(default_factory=list,max_length=32,
+        description="Ordered names of OUTPUT categories. Required for a plot when derived categories differ from input points.")
     chart: Literal["none", "bar", "line"]
     title: str = Field(min_length=1, max_length=120)
     unit: str = Field(max_length=60)
+
+    @field_validator("result_labels")
+    @classmethod
+    def label_lengths(cls, labels):
+        if any(not label.strip() or len(label)>80 for label in labels):
+            raise ValueError("Подпись результата должна содержать от 1 до 80 символов.")
+        return labels
 
 
 class PlannedTask(Schema):
     task: str = Field(min_length=1, max_length=180)
     tool: Literal["search", "read_page", "compare_columns", "calculate", "python_analysis", "finish"]
+
+    @field_validator("task", mode="before")
+    @classmethod
+    def caption(cls, value):
+        return value[:179] + "…" if isinstance(value,str) and len(value)>180 else value
 
 
 class Plan(Schema):
@@ -128,12 +158,13 @@ class Plan(Schema):
     finding: str = Field(max_length=280, description="Short observable result of the previous tool, or missing evidence. Empty on the first step.")
     remaining: list[PlannedTask] = Field(min_length=1, max_length=5, description="Ordered tasks in Russian and intended tools. The first task uses the tool selected in function.")
 
-    @field_validator("finding", mode="before")
+    @field_validator("finding", "goal", "requested_format", mode="before")
     @classmethod
-    def shorten_caption(cls, value):
+    def shorten_caption(cls, value, info):
         # The caption is presentation text. Never truncate evidence or tool arguments.
-        if isinstance(value, str) and len(value) > 280:
-            return value[:279].rsplit(" ", 1)[0].rstrip() + "…"
+        limit = {"finding":280, "goal":260, "requested_format":180}[info.field_name]
+        if isinstance(value, str) and len(value) > limit:
+            return value[:limit-1].rstrip() + "…"
         return value
 
     @model_validator(mode="after")
@@ -181,7 +212,7 @@ class SingleValue(Schema):
 class Finish(Schema):
     """Deliver a cited answer, an explicit lack of evidence, or a clarifying question."""
     tool_name: ClassVar[str] = "finish"
-    answer: str = Field(min_length=1, max_length=9500, description="Direct answer with inline source references. Match the requested format exactly. Include intermediate work only when the user asks for it.")
+    answer: str = Field(min_length=1, max_length=9500, description="Direct answer in the requested format. Cite measured facts with [N]. After each calculated result use its executed [C1] or [P1] ID; it links all original operands automatically. Include work only when asked.")
     facts: list[Fact] = Field(max_length=4, description="Up to four cited subject-relation-object triples from the answer. Empty if insufficient evidence.")
     citations: list[Citation] = Field(max_length=24, description="Verbatim evidence for each inline [N]. For an original page use the table or OCR/text layer. Empty only for missing evidence or a clarification.")
     confidence: Literal["high", "medium", "low"] = Field(description="Evidence strength for the answer. Low if evidence is missing.")
@@ -202,13 +233,14 @@ def choice_schema(available, supported=()):
 
 
 def compact(s):
-    return " ".join(s.replace("−", "-").split()).casefold()
+    return " ".join(s.translate(_MINUS).split()).casefold()
 
 
 # Spaces can group integer digits. A space following a fractional part
 # separates two cells, even when the next cell begins with three digits.
 _DIGITS = r"(?:\d{1,3}(?:[ \u00a0\u202f]\d{3}(?!\d))+|\d+)(?:[.,'’]\d+)*"
-_NUMBERS = re.compile(rf"(?<!\d)(?:\([+−-]?{_DIGITS}\)|[+−-]?{_DIGITS})")
+_MINUS = str.maketrans("−–","--")
+_NUMBERS = re.compile(rf"(?<!\d)(?:\([+−–-]?{_DIGITS}\)|[+−–-]?{_DIGITS})")
 
 
 def _source_grouping(tokens):
@@ -263,55 +295,109 @@ def numeric(token, *, grouping=None):
 
 
 def _operand(op, sources, calculations, question):
+    header_proof = None
+    registered = re.fullmatch(r"S([1-9]\d*)\.([1-9]\d*)", op.ref)
+    if registered:
+        n, i = map(int, registered.groups())
+        values = sources[n-1].get("verified_inputs",[]) if n<=len(sources) else []
+        if i>len(values):
+            if not (n<=len(sources) and op.quote and op.value):
+                raise ValueError(f"{op.ref} отсутствует в реестре подтверждённых чисел. Выберите input_ref из результатов поиска.")
+            # A generated slot may be absent although the same source contains
+            # the supplied original quote. It must pass the full raw-input check.
+            op = op.model_copy(update={"ref":f"S{n}"})
+        else:
+            item = values[i-1]
+            if ((op.value and numeric(op.value)!=numeric(item["value"])) or (op.quote and
+                    not re.search(r"(?<!\w)"+re.escape(compact(op.quote))+r"(?!\w)",compact(item["quote"])))):
+                raise ValueError(f"{op.ref} относится к «{item['quote']}», число {item['value']}. "
+                                 "Выберите input_ref нужного показателя и передайте его без повторной value и quote.")
+            header_proof = item.get("context_quote")
+            op = op.model_copy(update={"ref":f"S{n}", "value":item["value"], "quote":item["quote"]})
+    src = {}
     if op.ref == "Q":
-        body = question
+        fields = {"question": question}
     elif op.ref in calculations:
-        body = calculations[op.ref]["value"]
-        if compact(op.value) != compact(body):
-            raise ValueError("Число не совпадает с результатом предыдущего расчёта")
+        previous = calculations[op.ref]
+        fields = {"calculation": (previous["value"]+" "+previous.get("unit","")).strip()}
     elif re.fullmatch(r"S[1-9]\d*", op.ref) and int(op.ref[1:]) <= len(sources):
         src = sources[int(op.ref[1:]) - 1]
-        body = src.get("layout", src["text"])
+        fields = {k:src[k] for k in ("table","layout") if src.get(k)} if src.get("kind")=="page" else {"text":src["text"]}
     else:
         raise ValueError("Неизвестная ссылка на операнд")
-    # Tokenize first. A prefix of a grouped amount must never become an operand.
-    tokens = list(_NUMBERS.finditer(body))
-    grouping = _source_grouping([m[0].strip("()+−-") for m in tokens])
-    target = numeric(op.value, grouping=grouping)
-    matches = []
-    for m in tokens:
-        try:
-            if numeric(m[0], grouping=grouping) == target:
-                matches.append(m)
-        except ValueError:
-            continue
-    rows = []
-    for m in matches:
-        start = body.rfind("\n", 0, m.start()) + 1
-        end = body.find("\n", m.end())
-        rows.append((m, start, len(body) if end < 0 else end))
-    quote = compact(op.quote)
-    exact = [(m, start, end) for m, start, end in rows if quote in compact(body[start:end])]
-    if len({(start, end) for _, start, end in exact}) == 1:
-        m, start, end = exact[0]
-    elif quote in compact(body):
-        # PDF prose often wraps in the middle of a sentence. Bind the printed
-        # token to the actual quote span, never to the neighbouring line.
-        pattern = r"\s+".join(re.escape(word) for word in quote.split())
-        found = [(m, excerpt) for excerpt in re.finditer(pattern, body.replace("−", "-"), re.I)
-                 for m in matches if excerpt.start() <= m.start() and m.end() <= excerpt.end()]
-        if len(found) != 1:
-            raise MissingOperand(op)
-        m, excerpt = found[0]
-        return target, {"ref": op.ref, "value": m[0], "quote": body[excerpt.start():excerpt.end()]}
-    elif len(rows) == 1:
-        # A paraphrased caption can resolve to a unique printed number. Keep
-        # the actual source line so its label and period remain inspectable.
-        m, start, end = rows[0]
-    else:
+    # All comparisons below are on full original tokens inside the quoted
+    # passage. Even a unique number elsewhere cannot repair a fabricated quote.
+    pattern = r"\s+".join(map(re.escape,op.quote.translate(_MINUS).strip().split()))
+    if not pattern:
         raise MissingOperand(op)
-    start = max(start, m.end()-320, min(m.start()-140, end-320))
-    return target, {"ref": op.ref, "value": m[0], "quote": body[start:min(end, start+320)].strip()}
+    for field,body in fields.items():
+        excerpts = list(re.finditer(pattern,body.translate(_MINUS),re.I))
+        if field=="calculation":
+            # C references identify the immutable result directly.
+            excerpts = [re.match(r".+",body)]
+        if len(excerpts)!=1:
+            continue
+        tokens = list(_NUMBERS.finditer(body))
+        grouping = _source_grouping([m[0].strip("()+−-") for m in tokens])
+        target = numeric(op.value,grouping=grouping)
+        matches = []
+        for excerpt in excerpts:
+            for token in tokens:
+                if token.start()<excerpt.start() or token.end()>excerpt.end():
+                    continue
+                # Numeric input never drops a separately printed sign, or
+                # treats the numeric suffix of a product code as a measurement.
+                if re.search(r"(?:[±−+–-][^\S\n]*|[\w/])$", body[:token.start()]):
+                    continue
+                try:
+                    value = numeric(token[0],grouping=grouping)
+                except ValueError:
+                    continue
+                prefix = printed_prefix(body,token,excerpt.span(),src.get("table_row"))
+                table_unit = None
+                if not prefix and field=="layout":
+                    table_unit = layout_prefix(body,token)
+                    if table_unit:
+                        prefix = table_unit[0]
+                power = int(prefix.lastgroup[1:]) if prefix else 0
+                # A power-of-ten shift preserves every digit, even beyond the
+                # default Decimal context precision.
+                digits = value.as_tuple()
+                base = Decimal((digits.sign,digits.digits,digits.exponent+power))
+                if target!=value and (not prefix or target!=base):
+                    continue
+                convert = op.scale=="base" or target!=value
+                if convert and not prefix:
+                    continue
+                result = base if convert else value
+                start,stop = excerpt.span()
+                proof = {"ref":op.ref,"value":token[0],"input_value":format(result,"f"),"field":field}
+                if header_proof:
+                    proof["context_quote"] = header_proof
+                suffix = body[(prefix or token).end():].split("\n",1)[0]
+                code = currency(suffix)
+                if code:
+                    proof["currency"] = code
+                if src.get("document_id"):
+                    proof["doc_id"] = src["document_id"]
+                if prefix:
+                    scale_start,scale_stop = prefix.span()
+                    if table_unit:
+                        _, (scale_start,scale_stop),(h_start,h_stop),row_start = table_unit
+                        proof["column_quote"] = {"quote":body[h_start:h_stop],"field":field,"start":h_start,"stop":h_stop}
+                        if token.end()-row_start<=250:
+                            start = min(start,row_start)
+                    else:
+                        start,stop = min(start,scale_start),max(stop,scale_stop)
+                    proof.update(multiplier=str(10**power), scale="base" if convert else "printed",
+                                 scale_quote={"quote":body[scale_start:scale_stop],"field":field,"start":scale_start,"stop":scale_stop})
+                proof.update(quote=body[start:stop],start=start,stop=stop)
+                matches.append((result,proof))
+        if len(matches)==1:
+            return matches[0]
+        if matches:
+            break
+    raise MissingOperand(op)
 
 
 def operand_sources(ref, calculations):
@@ -320,10 +406,36 @@ def operand_sources(ref, calculations):
     return [n for op in calculations.get(ref, {}).get("operands", []) for n in operand_sources(op["ref"], calculations)]
 
 
+def _common_scale(value, proof, power):
+    """Express a verified operand in the requested decimal scale for an operation."""
+    incoming = 0 if proof.get("scale")=="base" else len(proof.get("multiplier","1"))-1
+    digits = value.as_tuple()
+    result = Decimal((digits.sign,digits.digits,digits.exponent+incoming-power))
+    proof["input_value"] = format(result,"f")
+    return result
+
+
 def calculate(action, sources, calculations, question):
     if not any(op.ref.startswith(("S", "C")) for op in (action.left, action.right)):
         raise ValueError("Укажите источник из документа хотя бы для одного операнда")
     (left, left_ref), (right, right_ref) = [_operand(op, sources, calculations, question) for op in (action.left, action.right)]
+    if action.operation in ("add","subtract","percent"):
+        codes = {r["currency"] for r in (left_ref,right_ref) if r.get("currency")}
+        unit = action.unit.strip()
+        magnitude = PREFIX.match(unit)
+        declared = currency(unit[magnitude.end():] if magnitude else unit)
+        if action.operation!="percent" and declared:
+            codes.add(declared)
+        if len(codes)>1:
+            raise ValueError("Валюта суммы или сравниваемых величин различается. Укажите подтверждённый курс и сначала пересчитайте сумму.")
+    if action.operation in ("add","subtract","percent") and any(ref.get("multiplier") for ref in (left_ref,right_ref)):
+        if not all(ref.get("multiplier") for ref in (left_ref,right_ref)):
+            # A bare value may belong to a page-wide scaled column. Its scale
+            # cannot be deduced from the other operand.
+            if any(ref.get("scale")!="base" for ref in (left_ref,right_ref) if ref.get("multiplier")):
+                raise ValueError("Разные входные масштабы: укажите scale=base для величины с приставкой и процитируйте единицу второго числа.")
+        power = 0 if action.operation=="percent" else prefix_exponent(action.unit)
+        left,right = _common_scale(left,left_ref,power),_common_scale(right,right_ref,power)
     operation, symbol = {"add": (operator.add, "+"), "subtract": (operator.sub, "−"),
                          "multiply": (operator.mul, "×"), "divide": (operator.truediv, "÷"),
                          "percent": (lambda a, b: a * 100 / b, "÷")}[action.operation]

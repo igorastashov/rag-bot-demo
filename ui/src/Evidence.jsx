@@ -44,8 +44,11 @@ function Hits({ hits, onSource, metric, searchView=false, term=null }) {
     const view = searchView ? {...hit, view:'search', ...(term && {search:{...hit.search,matches}})} : hit;
     return <li key={i} value={hit.rank || i+1}>
       <button className="source-link" onClick={()=>onSource(view)}>{sourceLabel(hit)}</button>
-      {hit.selected != null && <small>{hit.selected ? 'Отобран' : 'Вне отбора'}</small>}
-      {metric==='cross_encoder' && <small>Место {hit.rrf_rank} → {hit.rank} · оценка {formatScore(hit.score)}</small>}
+      {hit.selected != null && <small>{hit.selected ? (
+        hit.selection_rank ? 'Отобран № ' + hit.selection_rank : 'Отобран') : 'Вне отбора'}
+        {hit.selection_reason==='fusion' && ' · из лидеров объединённой выдачи'}
+        {hit.selection_reason==='coverage' && (hit.table_row ? ' · отдельная строка' : hit.page ? ' · отдельная страница' : ' · отдельный фрагмент')}</small>}
+      {metric==='cross_encoder' && <small>Место после объединения {hit.rrf_rank} → после оценки {hit.rank} · балл {formatScore(hit.score)}</small>}
       {hit.context_kind==='page_text' && <small>В контексте вся страница · найденных фрагментов: {hit.context_chunks.length}</small>}
       <Excerpt hit={hit} matches={matches}/>
       {!!origins.length && <details className="search-ranks"><summary>Позиции в поиске</summary>

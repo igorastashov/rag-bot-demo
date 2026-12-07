@@ -23,8 +23,8 @@ from .document_text import DocumentError
 from .page_evidence import Region, render
 from .page_marks import locate
 from .office_preview import legacy_pages
-from .rag_pipeline import answer_with_sources
-from .session_manager import ChatMessage, get_session
+from .rag_pipeline import prepare_answer
+from .session_manager import ChatMessage
 
 
 @asynccontextmanager
@@ -60,6 +60,12 @@ async def private_api(request: Request, call_next):
 class Question(BaseModel):
     question: str = Field(min_length=1, max_length=32_000)
     document_id: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    continuation_id: str | None = Field(default=None, pattern="^[A-Za-z0-9_-]{32}$")
+
+
+def confirms_continuation(text):
+    return re.fullmatch(r"(?:ок|ok|продолжай(?:те)?|продолжить|продолжи|да[, ]+продолжай(?:те)?)\s*[.!]*",
+                        text.strip(), re.IGNORECASE) is not None
 
 
 def owned_session(session_id: UUID, request: Request) -> str:
@@ -244,20 +250,34 @@ def send_message(body: Question, sid: str = Depends(owned_session), stream: bool
     question = body.question.strip()
     if not question:
         raise HTTPException(422, "Напишите вопрос.")
-    session = get_session(sid)
+    if body.continuation_id and not confirms_continuation(question):
+        raise HTTPException(422, "Подтвердите продолжение работы.")
+    token = body.continuation_id
+    if "continuation_id" not in body.model_fields_set and confirms_continuation(question):
+        token = workspace.continuation_id(sid)
+    if token and workspace.continuation_id(sid) != token:
+        raise HTTPException(409, "Это продолжение уже недоступно. Проверьте последнее сообщение.")
     ready_ids = [doc.id for doc in list_documents(sid)]
-    if body.document_id is not None:
+    if not token and body.document_id is not None:
         if body.document_id not in ready_ids:
             raise HTTPException(404, "Документ ещё не готов или недоступен.")
         ready_ids = [body.document_id]
 
     def answer(emit=None):
-        with session.lock:
-            history = workspace.messages(sid)
-            session.messages = [ChatMessage(**item) for item in history]
-            message = asdict(answer_with_sources(sid, question, document_ids=ready_ids, emit=emit))
-            workspace.save_turn(sid, question, message)
-            return message
+        with workspace.answer_guard(sid, wait=not token):
+            task = workspace.continuation(sid, token) if token else {}
+            doc_ids = task.get("document_ids", ready_ids)
+            if token and not set(doc_ids).issubset(doc.id for doc in list_documents(sid)):
+                raise workspace.TurnConflict("Один из исходных документов недоступен. Продолжение сохранено.")
+            history = workspace.messages(sid, before=task.get("original_turn"))
+            # Continuation handles are UI capabilities, never part of model history.
+            for item in history:
+                item.pop("continuation_id", None)
+            message, snapshot = prepare_answer(
+                sid, task.get("question", question), [ChatMessage(**item) for item in history],
+                document_ids=doc_ids, emit=emit, resume=task.get("snapshot"))
+            return workspace.save_turn(sid, question, asdict(message), snapshot=snapshot,
+                                       document_ids=doc_ids, resumed_from=token)
 
     if stream:
         events = Queue()
@@ -266,6 +286,8 @@ def send_message(body: Question, sid: str = Depends(owned_session), stream: bool
             try:
                 result = answer(lambda step: events.put({"step": step}))
                 events.put({"answer": result})
+            except workspace.TurnConflict as exc:
+                events.put({"error": str(exc), "refresh": True})
             except Exception:
                 logger.exception("Streaming question failed")
                 events.put({"error": "Не удалось завершить запрос. Попробуйте ещё раз."})
@@ -281,6 +303,8 @@ def send_message(body: Question, sid: str = Depends(owned_session), stream: bool
         return StreamingResponse(lines(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
     try:
         return answer()
+    except workspace.TurnConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
     except Exception as exc:
         logger.exception("Question failed for session %s", sid)
         raise HTTPException(502, "Не удалось получить ответ от модели. Попробуйте ещё раз.") from exc

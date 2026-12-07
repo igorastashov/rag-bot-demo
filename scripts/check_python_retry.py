@@ -3,15 +3,42 @@ import argparse
 import json
 from contextlib import nullcontext
 from decimal import Decimal
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import document_agent, llm_client
+from app.analysis_client import analyze
 from app.agent_tools import Calculate, PythonAnalysis, Verdict, calculate, choice_schema
 from app.retrieval import Trace
 
 
 def check(live_repair=False):
+    data = {"text":"Jan 9. Feb 15. Mar 25. Apr 18."}
+    samples = [dict(ref="S1",quote=f"{label} {number}",value=str(number),label=label)
+               for label,number in [("Jan",9),("Feb",15),("Mar",25),("Apr",18)]]
+    args = dict(points=samples, title="Изменения", unit="ед.",chart="bar",result_labels=["I","II"])
+    def run_python(code, **changes):
+        return analyze(PythonAnalysis(**{**args,**changes,"code":code}),[data],{},"")
+    failed = [
+        ("result = {v: v for v in values}", {}, "DictComp"),
+        ("result = values[7]", {}, "Строка 1"),
+        ("result = values[", {}, "позиция"),
+        ("result = sum(values)", {}, "подпис"),
+        ("result = sum(values)", {"result_labels":[]}, "result_labels"),
+    ]
+    for code,changes,error in failed:
+        try:
+            run_python(code,**changes)
+        except ValueError as exc:
+            assert error in str(exc), exc
+        else:
+            raise AssertionError(code)
+    graph = run_python("result = [values[1]-values[0], values[3]-values[2]]")
+    assert graph["values"] == ["6","-7"] and graph["labels"]==["I","II"] and graph["png"]
+    series = run_python("result = 0\nfor x in values:\n    result += x",chart="none",result_labels=[])
+    assert series["values"] == ["67"] and series["cells"][-1]["values"] == ["67"]
+    assert run_python("result = sum(v / 2 for v in values)",chart="none",result_labels=[])["values"]==["33.5"]
     # Two adjacent decimal cells and a four-digit year must remain separable.
     row = "2022 358,7 734,6"
     pair = Calculate(operation="subtract", left={"ref":"S1","quote":row,"value":"734,6"},
@@ -23,14 +50,17 @@ def check(live_repair=False):
     payload = dict(goal="Среднее", review="ok", change="continue", finding="Числа найдены",
                    remaining=[dict(tool="python_analysis", task="Найти среднее")],
                    function=dict(tool_name_discriminator="python_analysis",code="result = mean(values)", **params))
-    left, right = json.dumps(payload).split("mean(values)")
-    chunks = [SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=piece),finish_reason=reason)])
-              for piece,reason in [(left,None),("mean(values)"+right,None),("","stop")]]
-    drafts = []
-    with patch.object(llm_client, "_client") as client, patch.object(llm_client, "monotonic", side_effect=[1,1,2,2]):
-        client.with_options.return_value.chat.completions.create.return_value = nullcontext(iter(chunks))
-        parsed = llm_client.structured([],schema,on_code=drafts.append)
-    assert drafts == ["result = ", parsed.function.code]
+    for prefix in ("", "reading_after_calibration = mean(values)  # engineering measurement\n"*23):
+        long_code = prefix+"result = mean(values)"
+        payload["function"]["code"] = long_code
+        left, right = json.dumps(payload).rsplit("mean(values)",1)
+        chunks = [SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=piece),finish_reason=reason)])
+                  for piece,reason in [(left,None),("mean(values)"+right,None),("","stop")]]
+        drafts = []
+        with patch.object(llm_client, "_client") as client, patch.object(llm_client, "monotonic", side_effect=count(1)):
+            client.with_options.return_value.chat.completions.create.return_value = nullcontext(iter(chunks))
+            parsed = llm_client.structured([],schema,on_code=drafts.append)
+        assert drafts == [prefix+"result = ", long_code] and parsed.function.code == long_code
     actions = iter([("search", dict(query="Время для A и B")),
                     ("python_analysis", dict(params, code="result = sum(values) / 0")),
                     ("python_analysis", dict(params, code="result = mean(values)")),

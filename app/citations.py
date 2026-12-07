@@ -28,11 +28,11 @@ def _literal(quote, text):
     return found
 
 
-def verify(citations, linked, sources, aliases):
+def verify(citations, linked, sources, aliases, *, operand_quotes=()):
     used = set(linked)
     if any(n < 1 or n > len(sources) for n in used):
         raise ValueError("Исправьте номер источника в ответе.")
-    verified = []
+    verified = [q for q in operand_quotes if q["source"] in used]
     for citation in citations:
         n = citation.source
         if n not in used:
@@ -48,9 +48,26 @@ def verify(citations, linked, sources, aliases):
                 break
         else:
             raise ValueError(f"Цитата [{n}] не найдена дословно. Скопируйте подтверждающую строку из источника.")
-        verified.append({"source": n, "doc_id": src["document_id"], "page": src.get("page"),
-                         "quote": match.group(), "field": field, "start": match.start(), "stop": match.end()})
+        record = {"source": n, "doc_id": src["document_id"], "page": src.get("page"),
+                  "quote": match.group(), "field": field, "start": match.start(), "stop": match.end()}
+        if record not in verified:
+            verified.append(record)
     missing = used - {item["source"] for item in verified}
     if missing:
         raise ValueError("Добавьте дословную цитату для каждой ссылки: " + ", ".join(map(str, sorted(missing))))
     return verified
+
+
+def stated_facts(facts, answer):
+    """Optional graph facts must be expressible in their cited answer passage."""
+    passages = re.split(r"\n|(?<=[.!?;])\s+(?=[^\s\[])", answer)
+    declared = []
+    for fact in facts:
+        terms = [r"(?<!\w)" + r"\s+".join(map(re.escape, term.split())) + r"(?!\w)"
+                 for term in (fact.subject, fact.relation, fact.object)]
+        for passage in passages:
+            body = re.sub(r"\[\d+\]", "", passage)
+            if f"[{fact.source}]" in passage and all(re.search(term,body,re.I) for term in terms):
+                declared.append(fact.model_dump())
+                break
+    return declared

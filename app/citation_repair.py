@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import Field
 
 from .agent_tools import Citation, Schema
-from .citations import verify
+from .citations import _literal, verify
 
 
 class CitedLines(Schema):
@@ -20,30 +20,40 @@ class QuoteSelection(Schema):
     passages: list[CitedLines] = Field(max_length=16)
 
 
-def repair(answer, linked, citations, sources, aliases, question, select):
+def repair(answer, linked, citations, sources, aliases, question, select, *, operand_quotes=()):
     valid = []
     for cite in citations:
         if cite.source not in linked:
             continue
-        if cite.doc_id != aliases[sources[cite.source-1]["document_id"]]:
-            raise ValueError(f"Уточните документ для цитаты [{cite.source}].")
+        src = sources[cite.source-1]
+        alias = aliases[src["document_id"]]
+        if cite.doc_id != alias:
+            # Keep the linked registry entry fixed. Only a literal unique to
+            # this document can repair a mistyped D alias; never move a link.
+            actual = Citation(source=cite.source, doc_id=alias, quote=cite.quote)
+            verify([actual], [cite.source], sources, aliases)
+            in_operand = any(q["source"] == cite.source and _literal(cite.quote,q["quote"])
+                             for q in operand_quotes)
+            if not in_operand and not re.search(r"[^\W\d_]{2}", cite.quote):
+                raise ValueError(f"Уточните документ для числовой цитаты [{cite.source}].")
+            for other in sources:
+                if other["document_id"] == src["document_id"]:
+                    continue
+                fields = ("layout","table") if other.get("kind") == "page" else ("text",)
+                if any(" ".join(cite.quote.split()).casefold() in " ".join((other.get(f) or "").split()).casefold()
+                       for f in fields):
+                    raise ValueError(f"Уточните документ для цитаты [{cite.source}].")
+            cite = actual
         try:
             verify([cite],[cite.source],sources,aliases)
         except ValueError:
             continue
         valid.append(cite)
-    grounded = {c.source for c in valid}
-    cluster = re.compile(r"\[\d+\](?:[ \t]*\[\d+\])*")
-    def numbers(text):
-        return [int(x) for x in re.findall(r"\[(\d+)\]",text)]
-    # A redundant link may be omitted only if the claim already carries a
-    # verified source. A source cited alone must get its own evidence.
-    needed = set()
-    for match in cluster.finditer(answer):
-        refs = set(numbers(match[0]))
-        if not refs & grounded:
-            needed.update(refs)
+    grounded = {c.source for c in valid} | {q["source"] for q in operand_quotes}
+    needed = set(linked) - grounded
     if needed:
+        if select is None:
+            raise ValueError("Для отдельной ссылки нет точной цитаты.")
         lines, offered = {}, {}
         for n in sorted(needed):
             source = sources[n-1]
@@ -72,9 +82,7 @@ def repair(answer, linked, citations, sources, aliases, question, select):
                 continue
             source = sources[span.source-1]
             valid.append(Citation(doc_id=aliases[source["document_id"]],source=span.source,quote=quote))
-    retained = {c.source for c in valid}
+    retained = {c.source for c in valid} | grounded
     if needed-retained:
         raise ValueError("Для отдельной ссылки нет точной цитаты. Уберите неподтверждённое утверждение или найдите источник.")
-    answer = cluster.sub(lambda m:"".join(f"[{n}]" for n in numbers(m[0]) if n in retained),answer)
-    links = numbers(answer)
-    return answer,links,valid,verify(valid,links,sources,aliases)
+    return answer,linked,valid,verify(valid,linked,sources,aliases,operand_quotes=operand_quotes)

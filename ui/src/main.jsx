@@ -119,12 +119,16 @@ function Root() {
     <button className="quiet" onClick={start}>Повторить</button>}</main>;
 }
 
-async function streamAnswer(path, question, documentId, step) {
+async function streamAnswer(path, question, documentId, continuationId, step) {
   const response = await fetch('/api' + path + '/messages?stream=true', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question, document_id: documentId || null }),
+    body: JSON.stringify({ question, document_id: documentId || null, continuation_id: continuationId }),
   });
-  if (!response.ok) throw new Error((await response.json()).detail || 'Запрос не выполнен.');
+  if (!response.ok) {
+    const error = new Error((await response.json()).detail || 'Запрос не выполнен.');
+    error.refresh = response.status === 409;
+    throw error;
+  }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -138,7 +142,11 @@ async function streamAnswer(path, question, documentId, step) {
       for (const line of lines) {
         if (!line.trim()) continue;
         const event = JSON.parse(line);
-        if (event.error) throw new Error(event.error);
+        if (event.error) {
+          const error = new Error(event.error);
+          error.refresh = event.refresh;
+          throw error;
+        }
         if (event.step) step(event.step);
         if (event.answer) answer = event.answer;
       }
@@ -276,23 +284,24 @@ function App({ initial, newChat }) {
     void addDocuments(Array.from(files, file => ({ file, name: file.name })));
   }
 
-  async function sendQuestion(event) {
-    event.preventDefault();
-    const text = question.trim();
+  async function sendQuestion(text, continuationId = null, fromButton = false) {
     if (chatLock.current || resetting || !text) return;
     chatLock.current = true;
     setChatError('');
-    setQuestion('');
+    if (!fromButton) setQuestion('');
     setSteps([]);
     setPendingQuestion(text);
     try {
-      const answer = await streamAnswer(path, text, docId, step => setSteps(current => {
+      const answer = await streamAnswer(path, text, docId, continuationId, step => setSteps(current => {
         return current.some(item => item.id === step.id) ? current.map(item => item.id === step.id ? step : item) : [...current, step];
       }));
       setMessages(current => [...current, { role: 'user', content: text }, answer]);
     } catch (error) {
       setChatError(error.message);
-      setQuestion(text);
+      if (!fromButton) setQuestion(text);
+      if (error.refresh || continuationId) {
+        try { setMessages((await request(path)).messages); } catch { /* The chat can be reopened after reconnecting. */ }
+      }
     } finally {
       setPendingQuestion('');
       chatLock.current = false;
@@ -326,6 +335,7 @@ function App({ initial, newChat }) {
   }
 
   const chatting = Boolean(messages.length || pendingQuestion);
+  const canContinue = messages.at(-1)?.continuation_id;
   const visibleMessages = pendingQuestion ? [...messages, {role:'user', content:pendingQuestion},
     {role:'assistant', pending:true, trace:steps, sources:steps.find(s=>s.id==='context')?.hits || []}] : messages;
 
@@ -445,6 +455,9 @@ function App({ initial, newChat }) {
                         }}>{message.content}</Markdown>
                         <AnalysisFigures steps={message.trace} sources={message.sources} onSource={s => read(s, message.sources, message.content, message.citations)} />
                         <Sources sources={message.sources} answer={message.content} onSource={s => read(s, message.sources, message.content, message.citations)} />
+                        {canContinue && index === messages.length - 1 && !pendingQuestion &&
+                          <button type="button" className="quiet" disabled={resetting}
+                            onClick={() => sendQuestion('Продолжить', canContinue, true)}>Продолжить</button>}
                         </>}
                       </>
                     )}
@@ -460,7 +473,12 @@ function App({ initial, newChat }) {
               {d.name}{documents.some(other => other.id !== d.id && other.name === d.name) ? ' · ' + d.id.slice(0, 6) : ''}
             </option>)}
           </select>}
-          <form className="composer" onSubmit={sendQuestion}>
+          <form className="composer" onSubmit={event => {
+            event.preventDefault();
+            const text = question.trim();
+            const confirms = /^(?:ок|ok|продолжай(?:те)?|продолжить|продолжи|да[, ]+продолжай(?:те)?)\s*[.!]*$/iu.test(text);
+            sendQuestion(text, confirms ? canContinue || null : null);
+          }}>
             <textarea ref={chatField} aria-label="Вопрос" placeholder="Задайте вопрос…" maxLength={32000} rows={1}
               value={question} onChange={(event) => setQuestion(event.target.value)}
               onKeyDown={(event) => {

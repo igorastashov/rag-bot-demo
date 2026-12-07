@@ -70,6 +70,15 @@ def render(sid, doc, page, region):
     return stream.getvalue()
 
 
+def native_layout(sid, doc, page):
+    """Printed positions for a research reader, without an extra vision call."""
+    path, pdf = original(sid, doc, page)
+    if not pdf:
+        return ""
+    with pdfplumber.open(path, pages=[page]) as file:
+        return (file.pages[0].extract_text(layout=True) or "").strip()[:16000]
+
+
 def inspect_page(sid, doc, page, region, question):
     path, pdf = original(sid, doc, page)
     image = render(sid, doc, page, region)

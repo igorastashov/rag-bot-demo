@@ -8,12 +8,16 @@ import operator
 import re
 import statistics
 import sys
+import textwrap
 
+CODE_CHARS = 4096
+MAX_ASSIGNMENTS = 40
+MAX_AST_NODES = 550
 FUNCTIONS = {"sum": sum, "min": min, "max": max, "len": len, "round": round, "abs": abs,
              "mean": statistics.mean, "median": statistics.median}
 ALLOWED = (ast.Module, ast.Assign, ast.Expr, ast.Name, ast.Load, ast.Store, ast.Constant, ast.List,
-           ast.Tuple, ast.Subscript, ast.Slice, ast.ListComp, ast.comprehension, ast.Call,
-           ast.BinOp, ast.UnaryOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.USub, ast.UAdd)
+           ast.Tuple, ast.Subscript, ast.Slice, ast.ListComp, ast.GeneratorExp, ast.comprehension, ast.Call,
+           ast.BinOp, ast.UnaryOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.USub, ast.UAdd, ast.For, ast.AugAssign)
 
 
 OPERATIONS = {"Add": operator.add, "Sub": operator.sub, "Mult": operator.mul, "Div": operator.truediv}
@@ -29,6 +33,10 @@ def arithmetic(op, left, right):
 
 
 class NumericExpressions(ast.NodeTransformer):
+    def visit_AugAssign(self, node):
+        value = ast.BinOp(ast.Name(node.target.id,ast.Load()),node.op,node.value)
+        return ast.copy_location(ast.Assign([node.target],self.visit(value)),node)
+
     def visit_BinOp(self, node):
         return ast.copy_location(ast.Call(ast.Name("checked_op", ast.Load()),
             [ast.Constant(type(node.op).__name__), self.visit(node.left), self.visit(node.right)], []), node)
@@ -41,52 +49,84 @@ class NumericExpressions(ast.NodeTransformer):
 
 
 def evaluate(code, values, cells=None):
-    tree = ast.parse(code)
-    if not tree.body or len(tree.body) > 10 or len(list(ast.walk(tree))) > 140:
-        raise ValueError("Нужна короткая программа с результатом в result")
+    if not isinstance(code, str) or not code.strip() or len(code) > CODE_CHARS:
+        raise ValueError(f"Допустимая длина программы от 1 до {CODE_CHARS} символов")
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        raise ValueError(f"Строка {exc.lineno}, позиция {exc.offset}: {exc.msg}. Передайте только выражения Python без оформления Markdown, например result = sum(values).") from exc
+    if not tree.body:
+        raise ValueError("Нужна программа с результатом в result")
     if isinstance(tree.body[-1], ast.Expr):
         expression = tree.body[-1]
         tree.body[-1] = ast.copy_location(ast.Assign([ast.Name("result", ast.Store())], expression.value), expression)
-    for n in ast.walk(tree):
+    nodes = list(ast.walk(tree))
+    if len(nodes) > MAX_AST_NODES:
+        raise ValueError(f"Упростите выражения: допустимо до {MAX_AST_NODES} узлов программы")
+    if sum(isinstance(n, (ast.Assign, ast.AugAssign)) for n in nodes) > MAX_ASSIGNMENTS:
+        raise ValueError(f"Допустимо до {MAX_ASSIGNMENTS} присваиваний вместе с result")
+    reserved = {*FUNCTIONS, "values", "checked_op", "decimal_literal"}
+    for n in nodes:
         if not isinstance(n, ALLOWED):
-            raise ValueError("Этот синтаксис недоступен в числовой песочнице")
+            raise ValueError(f"Строка {getattr(n,'lineno',1)}: {type(n).__name__} недоступен. Используйте числовые присваивания, values[i], sum(values) и result.")
         if isinstance(n, ast.Constant) and (type(n.value) not in (int, float) or abs(n.value) > 10000):
             raise ValueError("Используйте числа документа через values")
         if isinstance(n, ast.Name) and not re.fullmatch("[a-zA-Z][a-zA-Z0-9_]{0,31}", n.id):
             raise ValueError("Используйте простые имена переменных")
         if isinstance(n, ast.Assign) and (len(n.targets) != 1 or not isinstance(n.targets[0], ast.Name)
-                or n.targets[0].id in {*FUNCTIONS, "values", "checked_op", "decimal_literal"}):
+                or n.targets[0].id in reserved):
             raise ValueError("Можно присваивать только числовым переменным")
+        if isinstance(n,ast.AugAssign) and (not isinstance(n.target,ast.Name) or n.target.id in reserved):
+            raise ValueError("Изменять можно только собственную числовую переменную")
+        if isinstance(n,ast.For) and (not isinstance(n.iter,ast.Name) or n.iter.id!="values"
+                or not isinstance(n.target,ast.Name) or n.target.id in reserved or n.orelse
+                or any(not isinstance(s,(ast.Assign,ast.AugAssign)) for s in n.body)
+                or any(isinstance(c,(ast.ListComp,ast.GeneratorExp)) for c in ast.walk(n))):
+            raise ValueError(f"Строка {n.lineno}: используйте for x in values с числовыми присваиваниями внутри.")
         if isinstance(n, ast.Call) and (not isinstance(n.func, ast.Name) or n.func.id not in FUNCTIONS or n.keywords):
             raise ValueError("Доступны sum, min, max, mean, median, len, round, abs")
-        if isinstance(n, ast.ListComp) and (len(n.generators) != 1 or
-                any(isinstance(c, ast.ListComp) for c in ast.walk(n.elt))):
+        if isinstance(n,(ast.ListComp,ast.GeneratorExp)) and (len(n.generators) != 1 or
+                any(isinstance(c,(ast.ListComp,ast.GeneratorExp)) for c in ast.walk(n.elt))):
             raise ValueError("Разрешён один проход по values")
         if isinstance(n, ast.comprehension) and (not isinstance(n.iter, ast.Name) or n.iter.id != "values"
                 or not isinstance(n.target, ast.Name) or n.ifs):
             raise ValueError("Итерировать можно только по входному ряду values")
+    if sum(isinstance(n,ast.For) for n in tree.body) > 1:
+        raise ValueError("Разрешён один цикл for x in values.")
     dependent = {"values"}
-    for stmt in tree.body:
-        if not isinstance(stmt, ast.Assign):
+    def dependency(stmt):
+        if isinstance(stmt,ast.For):
+            dependent.add(stmt.target.id)
+            for inner in stmt.body:
+                dependency(inner)
+            return
+        if not isinstance(stmt,(ast.Assign,ast.AugAssign)):
             raise ValueError("Используйте присваивания и итоговый result")
+        name = stmt.targets[0].id if isinstance(stmt,ast.Assign) else stmt.target.id
         uses_inputs = any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in dependent
                           for n in ast.walk(stmt.value))
-        if uses_inputs:
-            dependent.add(stmt.targets[0].id)
+        if uses_inputs or (isinstance(stmt,ast.AugAssign) and name in dependent):
+            dependent.add(name)
         else:
-            dependent.discard(stmt.targets[0].id)
+            dependent.discard(name)
+    for stmt in tree.body:
+        dependency(stmt)
     if "result" not in dependent:
         raise ValueError("Результат должен зависеть от входных значений")
     scope = {"__builtins__": {}, **FUNCTIONS, "values": tuple(values), "decimal_literal": Decimal, "checked_op": arithmetic}
     for stmt in ast.fix_missing_locations(NumericExpressions().visit(tree)).body:
-        exec(compile(ast.Module([stmt], []), "<analysis>", "exec"), scope)
-        name = stmt.targets[0].id
-        if cells is not None:
+        try:
+            exec(compile(ast.Module([stmt], []), "<analysis>", "exec"), scope)
+        except (NameError, TypeError, IndexError, ArithmeticError, ValueError) as exc:
+            raise ValueError(f"Строка {stmt.lineno}: {exc}. Доступно входных значений: {len(values)}, индексы 0–{len(values)-1}.") from exc
+        assignments = stmt.body if isinstance(stmt,ast.For) else [stmt]
+        for assignment in assignments if cells is not None else ():
+            name = assignment.targets[0].id
             try:
                 values_at_line = _numbers(scope[name])
             except ValueError:
                 continue
-            cells.append({"line": stmt.lineno, "name": name, "values": values_at_line})
+            cells.append({"line":assignment.lineno,"name":name,"values":values_at_line})
     return _numbers(scope["result"])
 
 
@@ -112,36 +152,53 @@ def draw(kind, labels, values, title, unit):
     matplotlib.use("Agg")
     from matplotlib import pyplot as plt
     plt.rcParams["text.parse_math"] = False
-    fig, ax = plt.subplots(figsize=(7, max(3.4, .35 * len(labels)) if kind == "bar" else 4),
+    displayed = [textwrap.fill(label, width=30 if kind == "bar" else 20) for label in labels]
+    lines = [text.count("\n")+1 for text in displayed]
+    vertical = kind == "line" and (len(labels) > 8 or max(map(len, labels)) > 18)
+    if kind == "bar":
+        size = (7, max(3.4, .9 + .20 * sum(lines) + .12 * len(lines)))
+    elif vertical:
+        # A rotated tick uses its line count as horizontal space. Reserve room
+        # even when adjacent categories both have several lines of text.
+        size = (max(7, 1.2 + len(lines)*(.16 + .18*max(lines))), 5.3)
+    else:
+        size = (max(7, 1.2 + len(labels) * max(map(len,labels)) * .074), 4)
+    fig, ax = plt.subplots(figsize=size,
                            layout="constrained", facecolor="#fffdf9")
     ax.set_facecolor("#fffdf9")
     data = list(map(float, values))
     if kind == "bar":
         ax.barh(range(len(labels)), data, color="#957451")
-        ax.set_yticks(range(len(labels)), labels)
+        ax.set_yticks(range(len(labels)), displayed, fontsize=9)
         ax.invert_yaxis()
         ax.set_xlabel(unit)
     else:
         ax.plot(range(len(labels)), data, marker="o", color="#896444")
-        ax.set_xticks(range(len(labels)), labels, rotation=30, ha="right")
+        ax.set_xticks(range(len(labels)), displayed, rotation=90 if vertical else 30,
+                      ha="center" if vertical else "right", fontsize=9)
         ax.set_ylabel(unit)
     ax.spines[["top", "right"]].set_visible(False)
     ax.set_title(title, loc="left", wrap=True)
     buf = BytesIO()
-    fig.savefig(buf, format="png", dpi=100)
+    fig.savefig(buf, format="png", dpi=100, bbox_inches="tight")
     plt.close(fig)
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def main(req):
     values = [Decimal(x) for x in req["values"]]
-    if not 1 <= len(values) <= 32 or len(req["code"]) > 1400:
+    if not 1 <= len(values) <= 32:
         raise ValueError("Превышен размер набора")
     cells = []
     result = evaluate(req["code"], values, cells)
-    reply = {"values": result, "cells": cells}
+    labels = req.get("result_labels") or (req["labels"] if len(result)==len(values) else [])
+    if labels and (len(labels)!=len(result) or not all(isinstance(s,str) and 0<len(s.strip())<=80 for s in labels)):
+        raise ValueError(f"Результатов {len(result)}; передайте столько же непустых подписей в result_labels.")
+    reply = {"values": result, "cells": cells,"labels":labels}
     if req["chart"] != "none":
-        reply["png"] = draw(req["chart"], req["labels"], result, req["title"], req["unit"])
+        if not labels:
+            raise ValueError(f"Для графика передайте result_labels: по одной подписи на каждое из {len(result)} выходных значений.")
+        reply["png"] = draw(req["chart"], labels, result, req["title"], req["unit"])
     return reply
 
 

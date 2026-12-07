@@ -268,7 +268,7 @@ def check_missing_operands():
         tool, args = next(seq)
         model = schema.model_json_schema()
         if tool == "read_page":
-            assert "Calculate" not in str(model["properties"]["function"])
+            assert "Calculate" in str(model["properties"]["function"])
             assert "PythonAnalysis" in str(model["properties"]["function"])
         if tool == "calculate":
             assert "Calculate" in str(model["properties"]["function"])
@@ -283,7 +283,7 @@ def check_missing_operands():
     assert answer == "Рост составил 4 минуты [2]."
     assert trace.steps["tool-3"]["outcome"] == "error" and trace.steps["tool-5"]["calculation"]["value"] == "4"
     assert trace.steps["tool-3"]["operand"] == dict(ref="S1", quote="Март 16 минут", value="16")
-    print("Two missing-operand failures require new evidence before the next calculation")
+    print("A missing operand can be corrected after inspecting the original page")
 
 
 def check_wrapped_quote():

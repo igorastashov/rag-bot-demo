@@ -8,6 +8,7 @@ from threading import Lock
 from uuid import uuid4
 
 from .config import get_settings
+from .session_manager import get_session
 
 
 root = get_settings().pdf_storage_root.parent / "workspaces"
@@ -37,6 +38,10 @@ def initialize():
                 seq INTEGER PRIMARY KEY, session TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS turns_session ON turns(session, seq);
+            CREATE TABLE IF NOT EXISTS continuations (
+                session TEXT PRIMARY KEY, token TEXT NOT NULL, turn INTEGER NOT NULL,
+                original_turn INTEGER NOT NULL, document_ids TEXT NOT NULL, snapshot TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, session TEXT NOT NULL, kind TEXT NOT NULL,
                 signature TEXT NOT NULL, name TEXT NOT NULL, stage TEXT NOT NULL,
@@ -81,15 +86,84 @@ def owns(token, sid):
                           (sid, fingerprint(token))).fetchone() is not None
 
 
-def messages(sid):
+def messages(sid, *, before=None):
     with database() as db:
-        rows = db.execute("SELECT question, answer FROM turns WHERE session=? ORDER BY seq", (sid,))
-        return [message for row in rows for message in (
-            {"role": "user", "content": row["question"], "sources": []}, json.loads(row["answer"])
-        )]
+        rows = db.execute("""
+            SELECT t.question, t.answer, c.token FROM turns t
+            LEFT JOIN continuations c ON t.session=c.session AND t.seq=c.turn
+            WHERE t.session=? AND (? IS NULL OR t.seq<?) ORDER BY t.seq
+        """, (sid, before, before))
+        history = []
+        for row in rows:
+            answer = json.loads(row["answer"])
+            if row["token"]:
+                answer["continuation_id"] = row["token"]
+            history.extend(({"role": "user", "content": row["question"], "sources": []}, answer))
+        return history
 
 
-def save_turn(sid, question, answer):
+class TurnConflict(Exception):
+    pass
+
+
+@contextmanager
+def answer_guard(sid, *, wait):
+    """A session-local SQLite lock releases on process exit, including an interrupted resume."""
+    lock = get_session(sid).lock
+    busy = "В этом чате уже выполняется запрос."
+    if not lock.acquire(blocking=wait):
+        raise TurnConflict(busy)
+    try:
+        with closing(sqlite3.connect(root / f"{sid}.lock", timeout=30 if wait else 0)) as gate:
+            try:
+                gate.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc):
+                    raise
+                raise TurnConflict(busy) from exc
+            yield
+    finally:
+        lock.release()
+
+
+def continuation_id(sid):
+    with database() as db:
+        row = db.execute("SELECT token FROM continuations WHERE session=?", (sid,)).fetchone()
+        return row["token"] if row else None
+
+
+def continuation(sid, token):
+    with database() as db:
+        row = db.execute("""
+            SELECT c.original_turn, c.document_ids, c.snapshot, t.question FROM continuations c
+            JOIN turns t ON t.session=c.session AND t.seq=c.original_turn
+            WHERE c.session=? AND c.token=?
+        """, (sid, token)).fetchone()
+        if not row:
+            raise TurnConflict("Это продолжение уже недоступно. Проверьте последнее сообщение.")
+        return {"original_turn": row["original_turn"], "question": row["question"],
+                "document_ids": json.loads(row["document_ids"]), "snapshot": json.loads(row["snapshot"])}
+
+
+def save_turn(sid, question, answer, *, snapshot=None, document_ids=(), resumed_from=None):
+    public = dict(answer)
+    public.pop("continuation_id", None)
+    token = token_urlsafe(24) if snapshot is not None else None
     with database(write=True) as db:
-        db.execute("INSERT INTO turns(session,question,answer) VALUES (?,?,?)",
-                   (sid, question, json.dumps(answer, ensure_ascii=False)))
+        db.execute("BEGIN IMMEDIATE")
+        original_turn = None
+        if resumed_from:
+            row = db.execute("SELECT original_turn FROM continuations WHERE session=? AND token=?",
+                             (sid, resumed_from)).fetchone()
+            if not row:
+                raise TurnConflict("Это продолжение уже недоступно. Проверьте последнее сообщение.")
+            original_turn = row["original_turn"]
+        seq = db.execute("INSERT INTO turns(session,question,answer) VALUES (?,?,?)",
+                         (sid, question, json.dumps(public, ensure_ascii=False))).lastrowid
+        db.execute("DELETE FROM continuations WHERE session=?", (sid,))
+        if token:
+            db.execute("INSERT INTO continuations VALUES (?,?,?,?,?,?)",
+                       (sid, token, seq, original_turn or seq, json.dumps(document_ids),
+                        json.dumps(snapshot, ensure_ascii=False, allow_nan=False)))
+            public["continuation_id"] = token
+    return public
