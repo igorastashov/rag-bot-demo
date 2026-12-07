@@ -233,8 +233,11 @@ def check_comparison_evidence():
     t.attach_marks(sources,selected)
     assert [s["text"] for s in sources[0]["evidence_marks"]]==["A","B","Printed total"]
     assert [s["text"] for s in sources[1]["evidence_marks"]]==["A"]
-    feedback = "Нужно проверить направление сравнения. " * 12
-    assert Verdict(decision="feedback",finding=feedback).finding == feedback
+    correction = "Нужно проверить направление сравнения."
+    assert Verdict(decision="feedback",finding=correction).finding == correction
+    feedback = correction + " Подробности проверки." * 25
+    shown = Verdict(decision="feedback", finding=feedback).finding
+    assert shown == feedback[:359].rstrip() + "…" and shown.startswith(correction)
 
 
 def check_truncated_json():

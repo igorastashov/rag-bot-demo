@@ -12,7 +12,7 @@ from typing import Literal
 from .agent_tools import ArithmeticVerdict, Calculate, ChartVerdict, CompareColumns, ComparisonSelection, Finish, MissingOperand, ReadPage, Search, PythonAnalysis, QuestionScope, Verdict, calculate, choice_schema, operand_sources
 from .column_comparison import compare
 from .comparison_answer import ComparisonAnswers
-from . import analysis_client
+from . import analysis_client, passages
 from .llm_client import IncompleteStructuredOutput, structured
 from .page_evidence import inspect_page, native_layout, REGION_LABEL
 from .document_outline import outline, section_at
@@ -79,6 +79,25 @@ calculate выполняет одну операцию над двумя вел�
 
 class UnverifiedClaim(ValueError):
     """The reviewer needs different evidence or a different conclusion."""
+
+
+def _needs_operand_search(observations):
+    failed_calls = set()
+    missing_input = False
+    for step in reversed(observations):
+        tool = step["tool"]
+        if tool in {"search", "read_page", "compare_columns"} and "result" in step and not step.get("reused_search"):
+            break
+        if tool not in {"calculate", "python_analysis"}:
+            continue
+        if "result" in step:
+            break
+        if "error" in step and "arguments" in step:
+            failed_calls.add((tool, json.dumps(step["arguments"], sort_keys=True)))
+            missing_input |= bool(step.get("needs_evidence"))
+            if missing_input and len(failed_calls) >= 2:
+                return True
+    return False
 
 
 class SearchTrace:
@@ -168,6 +187,10 @@ def _run(sid, question, docs, history, trace, k, resume):
     aliases = {f"D{i}": doc for i, doc in enumerate(docs, 1)}
     names = {d.id: d.name for d in docs}
     ids = {d.id: alias for alias, d in aliases.items()}
+    # Capture before retrieval. A publication during the attempt will still
+    # invalidate earlier hits at the next continuation.
+    row_counts = passages.table_row_counts(sid, names)
+    changed_aliases = set()
     catalog = {alias: {"файл": d.name, "страниц": d.pages} for alias, d in aliases.items()}
     sections = {}
     dialogue = []
@@ -290,10 +313,22 @@ def _run(sid, question, docs, history, trace, k, resume):
             raise ValueError("Для продолжения нужна исходная подборка документов.")
         question, original_question = resume["question"], resume["original_question"]
         sources, observations = resume["sources"], resume["observations"]
-        completed_searches = {(arg,()):[sources[n-1] for n in ns] for arg,ns in resume["searches"]}
+        prior_counts = resume.get("table_row_counts", {})
+        changed_aliases = {ids[d] for d, count in row_counts.items() if prior_counts.get(d) != count}
+        invalid_targets = changed_aliases | {"all"} if changed_aliases else set()
+        def reusable(args):
+            if not invalid_targets:
+                return True
+            action = json.loads(args)
+            if "query" not in action:
+                return True  # Other tools and their duplicate guards retain their identities.
+            targets = action.get("targets") or [{"document":"all"}]
+            return all(t["document"] not in invalid_targets for t in targets)
+
+        completed_searches = {(arg,()):[sources[n-1] for n in ns] for arg,ns in resume["searches"] if reusable(arg)}
         target_hits = {(doc, tuple(terms)):[sources[n-1] for n in nums]
-                       for doc, terms, nums in resume.get("target_hits", [])}
-        seen = {(args,tuple(context)):(ValueError,detail) for args,context,detail in resume["seen"]}
+                       for doc, terms, nums in resume.get("target_hits", []) if doc not in invalid_targets}
+        seen = {(args,tuple(context)):(ValueError,detail) for args,context,detail in resume["seen"] if reusable(args)}
         calculations, analyses = resume["calculations"], resume["analyses"]
         restore_tables(comparisons,resume["tables"])
         goal, remaining = resume["goal"], resume["remaining"]
@@ -343,17 +378,18 @@ def _run(sid, question, docs, history, trace, k, resume):
             available.append(Calculate)
         if sources and PythonAnalysis in supported:
             available.append(PythonAnalysis)
+        refresh_search = index == 1 and bool(changed_aliases)
         if observations:
             available.append(Finish)
             recent = observations[-2:]
             stalled_search = (len(recent)==2 and all(o["tool"]=="search" for o in recent)
                               and recent[-1].get("same_evidence"))
-            if sources and (observations[-1].get("reused_search") or stalled_search):
+            if sources and not refresh_search and (observations[-1].get("reused_search") or stalled_search):
                 available.remove(Search)
             # One calculation attempt is worth more than a third successive
             # rephrasing for a requested plot. Missing operands return precise
             # feedback; the following step may retrieve the missing data.
-            if (needs_plot and PythonAnalysis in available and len(observations)>=2
+            if (not refresh_search and needs_plot and PythonAnalysis in available and len(observations)>=2
                     and all(o["tool"]=="search" and "result" in o for o in observations[-2:])):
                 available = [PythonAnalysis, ReadPage] if ReadPage in available else [PythonAnalysis]
         input_register = {f"S{s['number']}.{i}":{"document":ids[s["document_id"]],"page":s.get("page"), **v}
@@ -363,11 +399,11 @@ def _run(sid, question, docs, history, trace, k, resume):
         target_results = [e for e in last_search.get("result",[]) if isinstance(e,dict) and "цитаты" in e]
         have_each_target = bool(target_results) and all(any(q.get("input_ref") for q in e["цитаты"]) for e in target_results)
         next_page = None
-        if (needs_plot and ReadPage in available and len(observations)>=2
+        if (not refresh_search and needs_plot and ReadPage in available and len(observations)>=2
                 and all(o["tool"]=="search" for o in observations[-2:])):
             next_page = _inspect_target(target_results,observations,sources,ids,missing_only=True)
         fresh_search = bool(observations and observations[-1]["tool"]=="search" and not observations[-1].get("same_evidence"))
-        direct_python = (PythonAnalysis in available and len(input_register)>=2 and (needs_plot or planned_python)
+        direct_python = (not refresh_search and PythonAnalysis in available and len(input_register)>=2 and (needs_plot or planned_python)
                          and (needs_plot or not analyses or fresh_search) and not (observations and observations[-1].get("needs_evidence"))
                          and (have_each_target or len(available)<=2 or last_python_error or
                          (observations and observations[-1]["tool"] in ("search","read_page") and len(remaining)>1
@@ -377,14 +413,21 @@ def _run(sid, question, docs, history, trace, k, resume):
             if observation["tool"] != "finish" or "error" not in observation:
                 break
             consecutive_drafts += 1
+        operand_search = _needs_operand_search(observations)
         if finalizing or (index == 9 and observations):
             available = [Finish]
+        elif operand_search:
+            available = [Search, ReadPage] if ReadPage in supported else [Search]
         elif consecutive_drafts >= 2 and (observations[-1].get("needs_evidence") or
                                            observations[-1]["error"] == observations[-2]["error"]):
             available.remove(Finish)
-        elif (steps_without_progress >= 3 and sources and not consecutive_drafts
-              and not (observations[-1].get("error") and observations[-1]["tool"] in {"calculate","python_analysis"})):
-            available = [Finish]
+        elif steps_without_progress >= 3 and sources and not consecutive_drafts:
+            last = observations[-1]
+            repairing = last.get("error") and last["tool"] in {"calculate", "python_analysis"}
+            researched = (last["tool"] in {"search", "read_page"} and "result" in last and
+                          not last.get("reused_search") and _needs_operand_search(observations[:-1]))
+            if not repairing and not researched:
+                available = [Finish]
         register = {f"[{s['number']}]": f"{ids[s['document_id']]} · PDF {s.get('page') or '-'} · "
                     + ("прочитан оригинал" if s.get("kind") == "page" else "текст поиска") for s in sources}
         payload = {"вопрос": question, "документы": catalog, "инструменты для планирования": tool_catalog, "реестр ссылок на этот ход": register,
@@ -393,6 +436,11 @@ def _run(sid, question, docs, history, trace, k, resume):
                    "результаты инструментов": observations, "осталось ходов": 10 - index}
         if input_register:
             payload["проверенные числовые входы"] = input_register
+        if operand_search and Finish not in available:
+            payload["следующий шаг"] = ("Для расчёта не подтверждены исходные данные. "
+                                       "Найдите недостающий показатель новым запросом или сверьте его на странице оригинала.")
+        if refresh_search:
+            payload["поиск можно повторить по текущему индексу таблиц"] = sorted(changed_aliases)
         if calculations or analyses:
             outputs = {**calculations, **{f"P{i}":v for i,v in enumerate(analyses,1)}}
             payload["результаты вычислений для ссылок"] = {
@@ -856,7 +904,7 @@ def _run(sid, question, docs, history, trace, k, resume):
         # Preserve the data and failed attempts across an explicit continuation.
         # A previous execution is terminal unless the user initiates a new slice.
         advanced = evidence_version() != initial_progress
-        stalls = 0 if advanced else (resume or {}).get("stalls",0)+1
+        stalls = 0 if advanced else 1 + (0 if changed_aliases else (resume or {}).get("stalls",0))
         outstanding = remaining
         if observations and remaining and "result" in observations[-1] and remaining[0]["tool"] == observations[-1]["tool"]:
             outstanding = remaining[1:]
@@ -869,7 +917,7 @@ def _run(sid, question, docs, history, trace, k, resume):
         checkpoint = {"version":1,"docs":[d.id for d in docs],"original_question":original_question,"question":question,
                       "goal":goal,"requirements":list(requirements),"remaining":outstanding,"sources":sources,
                       "observations":observations,"calculations":calculations,"analyses":analyses,"viewed":viewed,
-                      "tables":save_tables(comparisons), "stalls":stalls,"requested_format":requested_format,
+                      "tables":save_tables(comparisons), "table_row_counts":row_counts, "stalls":stalls,"requested_format":requested_format,
                       "single_value":single_value,"searches":[(arg,[h["number"] for h in hs]) for (arg,_),hs in completed_searches.items()],
                       "target_hits":[(doc,terms,[h["number"] for h in hs]) for (doc,terms),hs in target_hits.items()],
                       "seen":[(args,context,str(problem)) for (args,context),(_,problem) in seen.items()],

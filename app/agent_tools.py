@@ -54,9 +54,9 @@ class Operand(Schema):
 class MissingOperand(ValueError):
     """An operand needs a different or more complete source."""
 
-    def __init__(self, operand):
+    def __init__(self, operand, detail=None):
         self.operand = operand
-        super().__init__(f"Значение {operand.value} в {operand.ref} отсутствует либо неоднозначно. "
+        super().__init__(detail or f"Значение {operand.value} в {operand.ref} отсутствует либо неоднозначно. "
                          "Укажите в value напечатанное число, в quote дословно скопируйте подпись, число и единицу. "
                          "Для пересчёта тысяч или миллионов в единицы используйте scale=base.")
 
@@ -316,7 +316,7 @@ def _operand(op, sources, calculations, question):
         values = sources[n-1].get("verified_inputs",[]) if n<=len(sources) else []
         if i>len(values):
             if not (n<=len(sources) and op.quote and op.value):
-                raise ValueError(f"{op.ref} отсутствует в реестре подтверждённых чисел. Выберите input_ref из результатов поиска.")
+                raise MissingOperand(op, f"{op.ref} отсутствует в реестре подтверждённых чисел. Выберите input_ref из результатов поиска.")
             # A generated slot may be absent although the same source contains
             # the supplied original quote. It must pass the full raw-input check.
             op = op.model_copy(update={"ref":f"S{n}"})
@@ -324,8 +324,8 @@ def _operand(op, sources, calculations, question):
             item = values[i-1]
             if ((op.value and numeric(op.value)!=numeric(item["value"])) or (op.quote and
                     not re.search(r"(?<!\w)"+re.escape(compact(op.quote))+r"(?!\w)",compact(item["quote"])))):
-                raise ValueError(f"{op.ref} относится к «{item['quote']}», число {item['value']}. "
-                                 "Выберите input_ref нужного показателя и передайте его без повторной value и quote.")
+                raise MissingOperand(op, f"{op.ref} относится к «{item['quote']}», число {item['value']}. "
+                                     "Выберите input_ref нужного показателя и передайте его без повторной value и quote.")
             header_proof = item.get("context_quote")
             op = op.model_copy(update={"ref":f"S{n}", "value":item["value"], "quote":item["quote"]})
     src = {}
@@ -338,7 +338,7 @@ def _operand(op, sources, calculations, question):
         src = sources[int(op.ref[1:]) - 1]
         fields = {k:src[k] for k in ("table","layout") if src.get(k)} if src.get("kind")=="page" else {"text":src["text"]}
     else:
-        raise ValueError("Неизвестная ссылка на операнд")
+        raise MissingOperand(op, "Неизвестная ссылка на операнд")
     # All comparisons below are on full original tokens inside the quoted
     # passage. Even a unique number elsewhere cannot repair a fabricated quote.
     pattern = r"\s+".join(map(re.escape,op.quote.translate(_MINUS).strip().split()))

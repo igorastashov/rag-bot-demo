@@ -138,6 +138,18 @@ def publish_table_page(sid, doc, page, first, rows):
         db.execute("INSERT INTO docling_pages VALUES(?,?,?)", (doc,page,len(rows)))
 
 
+def table_row_counts(sid, docs):
+    """Revision of the append-only structured passages visible to this selection."""
+    counts = dict.fromkeys(docs, 0)
+    if not counts or not (folder(sid) / "passages.sqlite3").is_file():
+        return counts
+    slots = ",".join("?" for _ in counts)
+    with index(sid) as db:
+        counts.update(db.execute(f"SELECT doc,COUNT(*) FROM docling_rows WHERE doc IN ({slots}) GROUP BY doc",
+                                 tuple(counts)))
+    return counts
+
+
 def bm25(sid, doc_ids, query, limit, phrases=None):
     terms = lexical.query_terms([query]) if isinstance(query, str) else query
     phrases = lexical.exact_phrases([query]) if isinstance(query, str) else phrases or {}
