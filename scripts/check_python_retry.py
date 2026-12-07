@@ -107,7 +107,7 @@ def check(live_repair=False):
         if live_repair and t.steps.get("tool-2", {}).get("outcome") == "error":
             return llm_client.structured(messages, schema, **kwargs)
         if schema is Verdict:
-            return Verdict(decision="ok", finding="Значения и единицы совпадают")
+            return Verdict(correction=None)
         tool, args = next(actions)
         if tool == "python_analysis" and "mean" in args["code"]:
             observations = json.loads(messages[-1]["content"])["результаты инструментов"]

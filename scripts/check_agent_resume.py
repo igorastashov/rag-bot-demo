@@ -41,7 +41,7 @@ def check():
     def choose(messages, schema, **options):
         state = json.loads(messages[-1]["content"])
         if schema is Verdict:
-            return schema(decision="ok", finding="Обе пачки и вычет из вопроса учтены.")
+            return schema(correction=None)
         payloads.append(state)
         observations = state["результаты инструментов"]
         if not observations or (phase == "stall" and not observations[-1].get("reused_search")):

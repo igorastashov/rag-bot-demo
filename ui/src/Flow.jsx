@@ -104,7 +104,9 @@ function RowDetails({ row, steps, renderDetails }) {
         {clarified && <p><small>С учётом беседы</small><br/>{clarified}</p>}</> :
         row.kind==='plan' && s.remaining ?
         <TaskList items={s.remaining}/> :
-        <p>{finish && s.verdict==='ok' && <strong>Проверено. </strong>}{caption(s.calculation?.expression || s.detail) ||
+        finish && s.verdict==='ok' ?
+        <p>{s.answer_kind ? caption(s.detail) : 'Проверка ответа завершена.'}</p> :
+        <p>{caption(s.calculation?.expression || s.detail) ||
           (row.kind==='plan' ? 'Агент выбирает инструменты и порядок работы.' : s.status === 'active' ? 'Выполняется запрос.' : '')}</p>}
       {finish && s.checked_quotes?.length>0 ? <details className="flow-detail">
         <summary>Проверенные цитаты · {s.checked_quotes.length}</summary>
@@ -228,10 +230,10 @@ function FlowRail({rows, running, selected, onSelect}) {
   </ol></nav>;
 }
 
-export function FlowView({ steps = [], live, renderDetails }) {
+export function FlowView({ steps = [], live, renderDetails, answer }) {
   const [pinned, setPinned] = useState(null);
   const [expanded, setExpanded] = useState(true);
-  if (!steps.length && !live) return null;
+  if (!steps.length && !live) return answer;
   const rows = timeline(steps, live);
   const plans = steps.filter(s=>s.remaining);
   const active = live && steps.filter(s=>s.status==='active').at(-1);
@@ -245,7 +247,7 @@ export function FlowView({ steps = [], live, renderDetails }) {
   const status = live ? (activeTitle || (finished ? 'Сохраняем ответ' : rows.length ? 'Продолжаем работу' : 'Принимаем вопрос')) :
     (finished?.outcome==='partial' ? (steps.some(s=>s.id==='pause' && s.resumable) ? 'Можно продолжить' :
       steps.some(s=>s.reason==='model_unavailable') ? 'Модель недоступна' : 'Завершено с ограничениями') : 'Завершено');
-  return <section className={'trace'+(live?' live':'')} aria-label="Ход поиска">
+  return <><section className={'trace'+(live?' live':'')} aria-label="Ход поиска">
     <header className="flow-heading">
       <button className="flow-disclosure" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
         <span aria-hidden="true">{expanded?'▾':'▸'}</span> <span>Ход поиска</span>
@@ -259,5 +261,7 @@ export function FlowView({ steps = [], live, renderDetails }) {
         {selected && <RowDetails key={selected.key} row={selected} steps={steps} renderDetails={renderDetails}/>}
       </FlowLayout>}
     </>}
-  </section>;
+  </section>
+    {!live && (!expanded || !finished || selected?.step.id==='answer') && answer}
+  </>;
 }

@@ -4,9 +4,37 @@ export const toolTitles = {
   search:'Поиск в документах', read_page:'Чтение оригинала', calculate:'Расчёт',
   python_analysis:'Анализ в Python', compare_columns:'Сравнение столбцов', finish:'Подготовка ответа',
 };
-const revisions = new Set(['replace', 'extend', 'shorten']);
 const toolByTitle = Object.fromEntries(Object.entries(toolTitles).map(([tool,title]) => [title,tool]));
 toolByTitle['Проверка ответа'] = 'finish';
+
+// Match unchanged tasks first: two planned reads can refer to different pages.
+// A single remaining instance of a tool can keep its identity through a rewording.
+function reconcilePlan(old, tasks, planId) {
+  const available = new Set(old);
+  const next = tasks.map((item,i) => {
+    const title = toolTitles[item.tool] || item.task || String(item);
+    const task = item.task || title;
+    const row = {tool:item.tool, task, children:[],
+      step:{id:planId+'/task-'+i, title, status:'planned', detail:task}};
+    const match = old.find(r=>available.has(r) && r.tool===row.tool && r.task===task);
+    if (match) { row.key=match.key; available.delete(match); }
+    return row;
+  });
+  for (const row of next) {
+    if (!row.key) {
+      const candidates = [...available].filter(r=>r.tool===row.tool);
+      if (row.tool && candidates.length===1 && next.filter(r=>!r.key && r.tool===row.tool).length===1) {
+        row.key=candidates[0].key;
+        available.delete(candidates[0]);
+      }
+    }
+  }
+  for (const row of next) {
+    row.key ??= row.step.id;
+    row.step.id = row.key;
+  }
+  return {next, removed:[...available]};
+}
 
 // Replay persisted and streaming events identically. Keep the identity of a proposed
 // action when its tool starts, even when a subsequent plan describes it differently.
@@ -17,7 +45,8 @@ export function timeline(steps, live) {
   let previousTool;
   let search;
   for (const step of steps) {
-    if (step.id === 'context') continue;
+    // The API emits the delivery trace just before it saves the message.
+    if (step.id === 'context' || (live && step.id === 'answer')) continue;
     if (step.id === 'dialogue') {
       const question = rows.find(r=>r.step.id==='question');
       if (question) {
@@ -44,33 +73,14 @@ export function timeline(steps, live) {
       const owner = (step.reviews && rows.find(r => r.step.id === step.reviews)) || previousTool;
       if (!first && owner) owner.review = step;
       if (!step.remaining) continue;
-      const used = new Set();
-      pending = step.remaining.map((task,i) => {
-        const tool = task.tool;
-        const title = toolTitles[tool] || task.task || String(task);
-        const match = old.find(r => !used.has(r) && (tool ? r.tool === tool : r.step.title === title));
-        if (match) used.add(match);
-        const key = match?.key || step.id + '/task-' + i;
-        return {key, tool, task:task.task || title, children:[],
-          step:{id:key,title,status:'planned',detail:task.task || title}};
-      });
-      const orderChanged = old.map(r=>r.key).join('|') !== pending.map(r=>r.key).join('|');
-      if (!first && owner && (revisions.has(step.change) || orderChanged)) {
-        if (old.length) {
-          (owner.formerBranches ??= []).push({key:step.id, rows:old.map(r=>({
-            ...r, step:{...r.step, status:'superseded'},
-          }))});
-        }
-        // Both branches may contain the same tool. The new proposal has its own identity.
-        pending = pending.map((r,i)=>({...r,key:step.id+'/task-'+i,step:{...r.step,id:step.id+'/task-'+i}}));
+      const {next, removed} = reconcilePlan(old, step.remaining, step.id);
+      pending = next;
+      if (owner && removed.length) {
+        (owner.formerBranches ??= []).push({key:step.id, rows:removed.map(r=>({
+          ...r, step:{...r.step, status:'superseded'},
+        }))});
       }
       previousPlan = step;
-      continue;
-    }
-    if (step.id === 'answer' && previousTool?.tool === 'finish' &&
-        previousTool.step.verdict === 'ok' && step.outcome !== 'partial') {
-      previousTool.delivery = step;
-      if (pending.length) previousTool.unfinished = pending;
       continue;
     }
     const tool = step.action || toolByTitle[step.title];

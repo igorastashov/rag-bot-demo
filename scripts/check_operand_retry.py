@@ -27,7 +27,7 @@ def check():
     seq = iter(phase)
     def choose(messages,schema,**kwargs):
         if schema is Verdict:
-            return Verdict(decision="ok",finding="Проверены обе строки описи.")
+            return Verdict(correction=None)
         name, args = next(seq)
         if phase is resumed and name=="python_analysis":
             assert "PythonAnalysis" in str(schema.model_json_schema()["properties"]["function"])

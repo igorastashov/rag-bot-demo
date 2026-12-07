@@ -9,8 +9,8 @@ from unittest.mock import patch
 from httpx import ConnectError, ReadTimeout
 from pydantic import ValidationError
 
-from app import document_agent, passages
-from app.agent_tools import ArithmeticVerdict, Finish, MissingOperand, Operand, Search, Verdict, _operand, choice_schema
+from app import document_agent, passages, rag_pipeline
+from app.agent_tools import ArithmeticVerdict, ChartVerdict, Finish, MissingOperand, Operand, Search, Verdict, _operand, choice_schema
 from app.retrieval import Trace
 
 
@@ -24,14 +24,12 @@ def check():
         ("feedback", "replace", "Проверка обнаружила значение из октября.", "search", {"query": "ноябрь оборот 60"}),
         ("ok", "shorten", "Цитата указывает 60 рублей.", "finish", {"answer":"Оборот 60 рублей [1]."}),
     ]
-    verdicts = iter([("feedback", "В строке ноября 60 рублей, а 90 относится к октябрю."),
-                     ("ok", "Ноябрь и 60 рублей совпадают с ведомостью.")])
+    corrections = iter(["В строке ноября 60 рублей, а 90 относится к октябрю.", None])
     sequence = iter(decisions)
 
     def route(messages, schema, **kwargs):
         if schema is Verdict:
-            status, finding = next(verdicts)
-            return Verdict(decision=status, finding=finding)
+            return Verdict(correction=next(corrections))
         verdict, change, finding, tool, args = next(sequence)
         payload = json.loads(messages[-1]["content"])
         if change == "replace":
@@ -51,6 +49,57 @@ def check():
     assert trace.steps["plan-3"]["change"] == "replace" and trace.steps["plan-3"]["reviews"] == "tool-2"
     assert trace.steps["tool-4"]["verdict"] == "ok"
     print("Rejected draft, feedback in next state, revised tool, accepted answer OK")
+
+
+def check_verification_contract():
+    legacy = {"decision":"ok", "finding":"Ответ содержит фактические ошибки."}
+    for schema, extras in [(Verdict,{}), (ArithmeticVerdict,{"reports_calculated_value":False}),
+                           (ChartVerdict,{"chart_matches_question":True})]:
+        assert schema.model_validate({**extras,"correction":None}).correction is None
+        for invalid in [legacy, {**legacy,"correction":None}, {"correction":"  "}, {}]:
+            try:
+                schema.model_validate({**extras,**invalid})
+            except ValidationError:
+                pass
+            else:
+                raise AssertionError("Ambiguous or missing review accepted")
+
+    doc = SimpleNamespace(id="hatch", name="Реестр люков.txt", pages=None)
+    excerpt = "Люк Н расположен в западной галерее."
+    hit = (dict(document_id=doc.id, name=doc.name, page=None, chunk_index=0), excerpt)
+    for reviewed, label, expected in [
+        (legacy, "южной", "partial"),
+        ({"correction":"The quoted location is west, not south."}, "южной", "partial"),
+        ({"correction":None}, "западной", "verified")
+    ]:
+        clock = [0]
+        answer = f"Люк Н в {label} галерее [1]."
+        actions = iter([dict(tool_name_discriminator="search",query="Люк Н"),
+                        dict(tool_name_discriminator="finish",answer=answer,facts=[],confidence="high",
+                             citations=[dict(doc_id="D1",source=1,quote=excerpt)])])
+        def choose(messages, schema, **kwargs):
+            if schema is Verdict:
+                return schema.model_validate(reviewed)
+            action = next(actions)
+            return schema.model_validate(dict(goal="Установить место.",review="ok",change="continue",finding="",
+                remaining=[dict(tool=action["tool_name_discriminator"],task="Сверить реестр.")],function=action))
+        def emit(step):
+            if step["id"] == "tool-2" and step.get("outcome") == "error":
+                clock[0] = 500
+        with patch.object(document_agent, "monotonic", side_effect=lambda:clock[0]), \
+             patch.object(document_agent, "structured", side_effect=choose), \
+             patch.object(document_agent, "retrieve", return_value=[hit]), \
+             patch.object(rag_pipeline, "list_documents", return_value=[doc]):
+            reply, _ = rag_pipeline.prepare_answer("test","Где расположен люк Н?",[], emit=emit)
+        finish = next(s for s in reply.trace if s.get("action") == "finish")
+        assert reply.trace[-1]["outcome"] == expected
+        if expected == "verified":
+            assert finish["verdict"] == "ok" and finish["answer_kind"] == "answer"
+            assert len(reply.citations) == 1 and reply.content == answer.replace("[1]","[1](#source-1)")
+        else:
+            assert finish["outcome"] == "error" and finish.get("verdict") != "ok"
+            assert "южной" not in reply.content and not reply.citations
+    print("Contradictory reviews and explicit corrections never publish the draft; accepted evidence is delivered.")
 
 
 def check_plan_scope(compact=False):
@@ -76,7 +125,7 @@ def check_plan_scope(compact=False):
             assert payload["источники"][0]["текст"] == body
             if compact:
                 assert payload["ответ"] == "42 места [1]"
-            return Verdict(decision="ok",finding="В строке объекта указаны 42 места.")
+            return Verdict(correction=None)
         if not payload["результаты инструментов"]:
             assert body not in str(messages)
             assert payload["документы"] == {"D1":{"файл":doc.name,"страниц":7}}
@@ -114,7 +163,7 @@ def check_new_evidence():
         if schema is Verdict:
             evidence = json.loads(messages[-1]["content"])
             assert [s["номер"] for s in evidence["источники"]] == [1, 2]
-            return Verdict(decision="ok", finding="Подпись подтверждена на оригинале.")
+            return Verdict(correction=None)
         tool, args = next(sequence)
         return schema.model_validate(dict(goal="Прочитать подпись", requirements=["original_page"],
             review="ok", change="continue", finding="", remaining=[dict(task="Проверить схему", tool=tool)],
@@ -160,7 +209,7 @@ def check_selection_fallback():
         if schema is Verdict:
             checks = json.loads(messages[-1]["content"])
             assert [row["номер"] for row in checks["источники"]] == [1]
-            return Verdict(decision="ok", finding="Расписание указывает среду.")
+            return Verdict(correction=None)
         if trace.steps.get("tool-1"):
             raise ReadTimeout("No decision from provider")
         return schema.model_validate(dict(goal=goal, review="initial", change="initial", finding="",
@@ -238,9 +287,9 @@ def check_comparison_evidence():
     assert [s["text"] for s in sources[0]["evidence_marks"]]==["A","B","Printed total"]
     assert [s["text"] for s in sources[1]["evidence_marks"]]==["A"]
     correction = "Нужно проверить направление сравнения."
-    assert Verdict(decision="feedback",finding=correction).finding == correction
+    assert Verdict(correction=correction).correction == correction
     feedback = correction + " Подробности проверки." * 25
-    shown = Verdict(decision="feedback", finding=feedback).finding
+    shown = Verdict(correction=feedback).correction
     assert shown == feedback[:359].rstrip() + "…" and shown.startswith(correction)
 
 
@@ -251,7 +300,7 @@ def check_truncated_json():
 
     limited = InternalServerError("incomplete", response=Response(502,request=Request("POST","http://test/v1")),
                                   body={"error":{"code":"structured_output_failed","message":"finish_reason=length"}})
-    verdict = Verdict(decision="ok",finding="Соответствует источнику.")
+    verdict = Verdict(correction=None)
     streamed = APIError("structured output was incomplete (finish_reason=length); increase the output budget",
                         Request("POST","http://test/v1"),body=None)
     for failure in (limited,streamed,llm_client.IncompleteStructuredOutput("length")):
@@ -273,7 +322,7 @@ def check_missing_operands():
                 ("calculate",delta("S2")), ("finish",dict(answer="Рост составил 4 минуты [2].", facts=[], confidence="high", citations=[dict(source=2,doc_id="D1",quote=original)]))])
     def decide(messages, schema, **kwargs):
         if schema is Verdict:
-            return Verdict(decision="ok",finding="Оба числа из журнала.")
+            return Verdict(correction=None)
         tool, args = next(seq)
         model = schema.model_json_schema()
         if tool == "read_page":
@@ -324,7 +373,7 @@ def check_final_budget(elapsed, expect_verified):
             now[0] += 20
             if schema is Finish:
                 return Finish(answer="В подвале [1].", confidence="high", citations=[dict(source=1,doc_id="D1",quote="Коробки хранятся в подвале")], facts=[])
-            return Verdict(decision="ok", finding="Место подтверждено складской ведомостью.")
+            return Verdict(correction=None)
         return schema.model_validate(dict(goal="Установить место хранения", review="initial", change="initial", finding="",
             remaining=[dict(task="Найти место хранения", tool="search")],
             function=dict(tool_name_discriminator="search", query="место хранения")))
@@ -354,7 +403,7 @@ def check_uncited_limit():
         if schema is Verdict:
             data = json.loads(messages[-1]["content"])
             assert data["источники"][0]["текст"] == body and not data["проверенные цитаты"]
-            return Verdict(decision="ok", finding="The recorded measurement concerns intake.")
+            return Verdict(correction=None)
         action = next(actions)
         return schema.model_validate(dict(goal=question, review="ok", change="continue", finding="",
             remaining=[dict(task=question, tool=action["tool_name_discriminator"])], function=action))
@@ -363,6 +412,7 @@ def check_uncited_limit():
     with patch.object(document_agent, "structured", decide), patch.object(document_agent, "retrieve", return_value=[hit]):
         answer, _ = document_agent.run("test", question, [doc], [], trace, 5)
     assert answer == message and trace.steps["tool-2"]["confidence"] == "low"
+    assert trace.steps["tool-2"]["answer_kind"] == "insufficient_evidence"
     print("Limitation without a fabricated quote verified against retrieved evidence")
 
 
@@ -374,7 +424,7 @@ def check_unmeasured_operand():
     def decide(messages,schema,**kwargs):
         if schema is ArithmeticVerdict:
             answer=json.loads(messages[-1]["content"])["ответ"]
-            return schema(decision="ok",finding="Compared with the journal.",reports_calculated_value="change was" in answer)
+            return schema(correction=None, reports_calculated_value="change was" in answer)
         if trace.steps.get("tool-1"):
             tool="finish"
             args=dict(answer=next(drafts),citations=[dict(source=1,doc_id="D1",quote=body)],facts=[],confidence="high")
@@ -391,6 +441,7 @@ def check_unmeasured_operand():
 
 
 if __name__ == "__main__":
+    check_verification_contract()
     check_unmeasured_operand()
     check()
     check_plan_scope()

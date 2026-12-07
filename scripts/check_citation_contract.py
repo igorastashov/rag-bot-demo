@@ -156,7 +156,7 @@ def check_finish_registry():
                 ("S1","D1","west"),("S2","D2","east")]
             assert list(checks["расчёты"]) == ["C1"]
             assert [q["quote"] for q in checks["проверенные цитаты"]] == data[:2]
-            return Verdict(decision="ok",finding="Сверены две описи")
+            return Verdict(correction=None)
         kind,args=next(actions)
         return schema.model_validate(dict(goal="Сравнить описи.",requirements=["computation"],
             review="initial" if kind=="search" else "ok",change="continue",finding="",

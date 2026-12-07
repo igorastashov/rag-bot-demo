@@ -59,7 +59,7 @@ def check(url):
         step("plan-1","Составление плана",remaining=[search,read,calc,finish],goal="Найти подтверждение",change="initial",
              tool_catalog=["search","read_page","calculate","python_analysis","finish"],available=["search","read_page"],
              documents=[{"файл":"Маршрут.pdf","страниц":4}],dialogue_turns=1)
-        planned = rail.get_by_role("button", name="Поиск в документах")
+        planned = rail.get_by_role("button", name="Поиск в документах", exact=True).first
         panel = flow.get_by_role("region", name="Подробности шага")
         rail.get_by_role("button",name="Составление плана").click()
         panel.get_by_text("На входе",exact=True).click()
@@ -103,10 +103,10 @@ def check(url):
         expect(panel.get_by_text("Результат поиска",exact=True)).to_be_visible()
 
         step("plan-2","Оценка результата и план",change="shorten",reviews="tool-1",
-             finding="В поиске найдены оба значения.",remaining=[calc,finish],goal="Найти подтверждение")
+             finding="В поиске найдены оба значения.",remaining=[calc,search,finish],goal="Найти подтверждение")
         step("tool-2","Расчёт","active",action="calculate")
         expect(rail.get_by_role("button",name="План изменён")).to_have_count(0)
-        expect(rail.locator('[data-state="superseded"] button')).to_have_count(3)
+        expect(rail.locator('[data-state="superseded"] button')).to_have_text(["Чтение оригинала"])
         active_calc = rail.locator('[aria-current="step"]')
         expect(active_calc).to_have_text("Расчёт")
         main = active_calc.bounding_box()
@@ -115,7 +115,7 @@ def check(url):
         side = retired.first.bounding_box()
         assert abs(main["x"]-owner["x"]) <= 1 and owner["y"] < main["y"]
         assert side["x"] > main["x"]+main["width"] and abs(side["y"]-main["y"]) <= 1
-        retired.nth(1).click()
+        retired.first.click()
         expect(panel).to_contain_text("Шаг не выполнялся")
         expect(panel).not_to_contain_text("В поиске найдены оба значения.")
         expect(panel.locator("details")).to_have_count(0)
@@ -152,6 +152,11 @@ def check(url):
         step("plan-3","Оценка результата и план",change="extend",reviews="tool-2",
              finding="Нужна сверка исходной страницы.",remaining=[read,finish])
         step("tool-3","Чтение оригинала",action="read_page")
+        finish_button = rail.get_by_role("button", name="Подготовка ответа", exact=True)
+        finish_button.evaluate("e=>window.finishNode=e")
+        step("plan-4","Оценка результата и план",change="replace",reviews="tool-3",
+             remaining=[dict(tool="finish", task="Составить итог с подтверждёнными цитатами")])
+        assert finish_button.evaluate("e=>e===window.finishNode")
         step("python","Анализ в Python",action="python_analysis",code="result = sum(values)",
              analysis=dict(unit="км",values=["15"],operands=[dict(ref="S1",value="8",label="Туда"),dict(ref="S2",value="7",label="Обратно")]))
         rail.get_by_role("button",name="Анализ в Python").click()
@@ -160,19 +165,31 @@ def check(url):
         expect(panel).to_contain_text("Результат 15 км")
         step("tool-4","Проверка ответа",action="finish",verdict="ok")
         expect(rail.get_by_text("Отменённые шаги",exact=True)).to_have_count(2)
-        expect(retired).to_have_count(4)
+        expect(retired).to_have_text(["Чтение оригинала","Поиск в документах"])
         retired.first.click()
         step("answer","Ответ",outcome="verified")
+        expect(rail.get_by_role("button",name="Ответ",exact=True)).to_have_count(0)
         page.evaluate("trace=>window.emitEvent({answer:{role:'assistant', content:'Ответ по источнику.',sources:[],trace}})",list(history.values()))
         expect(page.get_by_role("article",name="Ответ",exact=True)).to_be_visible()
         expect(retired.first).to_have_attribute("aria-pressed","true")
         expect(panel).to_contain_text("Шаг не выполнялся")
         expect(flow.locator(".working-ring")).to_have_count(0)
-        expect(rail.get_by_role("button",name="Ответ",exact=True)).to_have_count(0)
-        rail.get_by_role("button",name="Подготовка ответа",exact=True).last.click()
-        expect(panel).to_contain_text("Проверено.")
+        final = rail.get_by_role("button",name="Ответ",exact=True)
+        expect(final).to_have_count(1)
+        answer_text = page.get_by_text("Ответ по источнику.", exact=True)
+        expect(answer_text).to_have_count(0)
+        finish_button.click()
+        expect(panel).to_contain_text("Проверка ответа завершена.")
+        expect(answer_text).to_have_count(0)
         expect(panel.get_by_text("Инструменты агента",exact=True)).to_have_count(0)
+        final.click()
+        expect(answer_text).to_be_visible()
         assert planned.evaluate("e=>e===window.firstNode")
+        rail.get_by_role("button",name="Чтение оригинала",exact=True).last.click()
+        expect(answer_text).to_have_count(0)
+        flow.get_by_role("button",name="Ход поиска").click()
+        expect(answer_text).to_be_visible()
+        flow.get_by_role("button",name="Ход поиска").click()
         page.set_viewport_size(dict(width=390,height=820))
         expect(divider).to_be_hidden()
         assert flow.evaluate("e=>e.scrollWidth <= e.clientWidth + 1")

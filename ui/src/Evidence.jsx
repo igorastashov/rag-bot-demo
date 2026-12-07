@@ -86,8 +86,8 @@ export function Sources({ sources = [], answer = '', onSource }) {
   </details>;
 }
 
-export function TraceView({ steps = [], live = false, onSource }) {
-  return <FlowView steps={steps} live={live} renderDetails={step=><>
+export function TraceView({ steps = [], live = false, onSource, children }) {
+  return <FlowView steps={steps} live={live} answer={children} renderDetails={step=><>
     {/(?:^|-)queries$/.test(step.id) && step.queries ?
       <ol className="search-queries">{step.queries.map((q,i)=><li key={i}>{q}</li>)}</ol> :
       step.queries?.map((q,i)=><div className="step-reading" key={i}><PageReading text={q} /></div>)}

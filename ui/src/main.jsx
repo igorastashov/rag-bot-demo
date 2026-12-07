@@ -409,7 +409,7 @@ function App({ initial, newChat }) {
                     </span>
                     {tableJob && tableJob.stage!=='ready' && <span className="document-meta" role="status">
                       {tableJob.stage==='error' ? <>Таблицы · <button className="quiet retry" onClick={()=>retryJob(tableJob.id)}>Повторить</button></> :
-                       tableJob.total ? 'Таблицы · стр. '+tableJob.done+' из '+tableJob.total : 'Таблицы в очереди'}
+                       tableJob.detail || (tableJob.total ? 'Таблицы · проверено страниц '+tableJob.done+' из '+tableJob.total : 'Таблицы в очереди')}
                     </span>}
                   </div>
                 </li>
@@ -442,7 +442,7 @@ function App({ initial, newChat }) {
                     aria-label={message.role === 'user' ? 'Ваш вопрос' : message.pending ? 'Агент работает' : 'Ответ'}>
                     {message.role === 'user' ? <p>{message.content}</p> : (
                       <>
-                        <TraceView steps={message.trace} live={Boolean(message.pending)} onSource={s => read(s, message.sources, message.content, message.citations)} />
+                        <TraceView steps={message.trace} live={Boolean(message.pending)} onSource={s => read(s, message.sources, message.content, message.citations)}>
                         {!message.pending && <>
                         <Markdown skipHtml components={{
                           a: ({ href, children }) => {
@@ -459,6 +459,7 @@ function App({ initial, newChat }) {
                           <button type="button" className="quiet" disabled={resetting}
                             onClick={() => sendQuestion('Продолжить', canContinue, true)}>Продолжить</button>}
                         </>}
+                        </TraceView>
                       </>
                     )}
                   </article>

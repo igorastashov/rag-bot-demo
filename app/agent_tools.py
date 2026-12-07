@@ -182,14 +182,16 @@ class Plan(Schema):
 
 
 class Verdict(Schema):
-    finding: str = Field(min_length=1,max_length=360,
-        description="One brief observable finding. For feedback name one discrepancy and the needed correction first.")
-    decision: Literal["ok", "feedback"]
+    correction: str | None = Field(min_length=1, max_length=360,
+        description="Null when the draft passes all checks. Otherwise state one concrete discrepancy and the required correction first. Never write a success message here.")
 
-    @field_validator("finding",mode="before")
+    @field_validator("correction", mode="before")
     @classmethod
-    def short_finding(cls, value):
-        return value[:359].rstrip()+"…" if isinstance(value,str) and len(value)>360 else value
+    def short_correction(cls, value):
+        if isinstance(value, str):
+            value = value.strip()
+            return value[:359].rstrip()+"…" if len(value)>360 else value
+        return value
 
 
 class ChartVerdict(Verdict):

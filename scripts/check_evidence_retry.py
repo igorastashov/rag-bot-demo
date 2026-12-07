@@ -64,7 +64,7 @@ def replay(second_error, *, at_deadline=False):
             return Finish(answer="Для сравнения исходных сведений пока недостаточно.",
                           answer_kind="insufficient_evidence",citations=[],facts=[],confidence="low")
         if schema is Verdict:
-            return Verdict(decision="ok",finding="Недостающие сведения обозначены.")
+            return Verdict(correction=None)
         stage = len(calls)
         if schema.__name__ == "DocumentProgram":
             calls.append("direct_python")

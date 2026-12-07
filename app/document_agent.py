@@ -821,16 +821,16 @@ def _run(sid, question, docs, history, trace, k, resume):
                              checked_calculations=list(used_calcs), checked_analyses=len(used_analyses), checked_quotes=quotes)
                 verdict = structured([{"role": "system", "content":
                     "Проверь ответ на исходный вопрос с учётом беседы, условий, формата и всех запрошенных действий. "
-                    "Язык ответа должен совпадать с языком исходного сообщения пользователя или с явно запрошенным языком. Язык дословных цитат сохраняется. При расхождении верни feedback. "
-                    "Если пользователь ограничил форму, лишние пункты или подробности расчёта требуют feedback даже при верном итоге. "
+                    "Язык ответа должен совпадать с языком исходного сообщения пользователя или с явно запрошенным языком. Язык дословных цитат сохраняется. Отметь расхождение в correction. "
+                    "Если пользователь ограничил форму, лишние пункты или подробности расчёта требуют исправления даже при верном итоге. "
                     "Пользователь видит выделенные цитаты. Каждое существенное утверждение должно следовать именно из этих цитат и расчётов над подтверждёнными входами. "
                     "Проверь, что расчёт относится к названным в утверждении объектам, периодам и единицам; одного совпадения результата недостаточно. "
                     "Каждый факт из ответа должен присутствовать в тексте ответа и подтверждаться своей ссылкой. Отвергни незаявленные отношения и подмену документа. "
-                    "Полный источник нужен для проверки контекста и противоречий. Если доказательство находится в другом, невыделенном месте, верни feedback. "
+                    "Полный источник нужен для проверки контекста и противоречий. Если доказательство находится в другом, невыделенном месте, укажи это в correction. "
                     "Численное расхождение само по себе не доказывает его причину. Для любого объяснения нужна прямая цитата с причиной. "
                     "Сумма выбранных строк подтверждает сумму этих строк. Для итога по всей организации нужна строка итога "
                     "или прямое основание полноты. Максимумы и минимумы сравнивай со всеми сопоставимыми строками; разделить первое место могут только равные значения. "
-                    "Без цитат допускаются только уточнение запроса или указание на нехватку данных. Если черновик без цитат сообщает факты либо просмотренные источники прямо отвечают на вопрос, верни feedback. "
+                    "Без цитат допускаются только уточнение запроса или указание на нехватку данных. Если черновик без цитат сообщает факты либо просмотренные источники прямо отвечают на вопрос, укажи, что исправить. "
                     "Для графика сравни с вопросом именно реально отрисованные chart_values, chart_labels и chart_unit. "
                     "Проверь, показаны ли все запрошенные измерения и единицы; верный отдельный итог не подтверждает график. "
                     "Если раньше проверка обнаружила подмену показателя, сверь конкретное исправление по оригиналу. "
@@ -839,24 +839,25 @@ def _run(sid, question, docs, history, trace, k, resume):
                     "дополнительные пояснения, с указанной для него ссылкой. Проверь подписи и обозначения разделов, "
                     "строк и столбцов, единицы, периоды и результаты вычислений. Убедись, что направление сравнения "
                     "согласуется с числами, а выводы об эффективности или причинах следуют из измеренных показателей. "
-                    "Верни ok для подтверждённого ответа или обоснованного указания на недостающие данные. Иначе верни "
-                    "feedback с конкретным несоответствием. В finding одна короткая фраза о главной проверке, без перечисления всех строк."},
+                    "Для подтверждённого ответа или обоснованного указания на недостающие данные верни correction: null. "
+                    "При замечании запиши в correction одну короткую фразу с конкретным несоответствием и нужным исправлением."},
                     {"role": "user", "content": json.dumps(checks, ensure_ascii=False)}], review_type, max_tokens=700,
                     **verification_options)
                 if isinstance(verdict, ChartVerdict) and not verdict.chart_matches_question:
+                    problem = verdict.correction or "Построенный ряд, его подписи или единицы расходятся с запросом."
                     for analysis in used_analyses:
                         analysis["plot_rejected"] = True
-                        analysis["review_feedback"] = verdict.finding
-                    raise ValueError("Исправьте график в Python: "+verdict.finding)
-                if verdict.decision == "feedback":
+                        analysis["review_feedback"] = problem
+                    raise ValueError("Исправьте график в Python: "+problem)
+                if verdict.correction is not None:
                     for calculation in [*used_calcs.values(),*used_analyses]:
-                        calculation["review_feedback"] = verdict.finding
+                        calculation["review_feedback"] = verdict.correction
                     if used_calcs or used_analyses:
-                        lines = locate_review_values(verdict.finding,sources,reviewed)
+                        lines = locate_review_values(verdict.correction,sources,reviewed)
                         if lines:
                             trace.update(key,detail="Сверяем замечание с исходными строками")
-                            raise UnverifiedClaim(verdict.finding+" Строки для проверки: "+", ".join(lines))
-                    raise UnverifiedClaim(verdict.finding)
+                            raise UnverifiedClaim(verdict.correction+" Строки для проверки: "+", ".join(lines))
+                    raise UnverifiedClaim(verdict.correction)
                 if isinstance(verdict,ArithmeticVerdict) and verdict.reports_calculated_value:
                     raise UnverifiedClaim("Подтвердите вычисленный результат калькулятором или анализом в Python. Если операнда в документе нет, укажите известные измерения и какое значение отсутствует.")
                 answer = action.answer
@@ -873,7 +874,11 @@ def _run(sid, question, docs, history, trace, k, resume):
                         anchors.append(quote["quote"])
                         if quote["field"] == "text":
                             src.setdefault("quotes", []).append([quote["start"], quote["stop"]])
-                trace.finish(key, verdict.finding, facts=facts, verdict="ok", confidence=action.confidence, checked_quotes=quotes)
+                finding = {"insufficient_evidence": "Проверено, какие сведения отсутствуют.",
+                           "clarification": "Проверена необходимость уточнения."}.get(
+                               action.answer_kind, f"Подтверждающих цитат: {len(quotes)}.")
+                trace.finish(key, finding, facts=facts, verdict="ok", answer_kind=action.answer_kind,
+                             confidence=action.confidence, checked_quotes=quotes)
                 break
             observations.append({"tool": action.tool_name, "arguments": action.model_dump(), "result": result})
             evidence_after = evidence_version()
