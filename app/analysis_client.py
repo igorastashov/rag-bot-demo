@@ -29,12 +29,17 @@ def _conversion_factors(text):
         ((r"с|сек\.?|секунд\w*|s|sec|seconds?",1),(r"мин\.?|минут\w*|min|minutes?",60),
          (r"ч\.?|час(?:а|ов|ы)?|h|hours?",3600),(r"сут(?:ки|ок)|days?",86400)),
         ((r"мм|миллиметр\w*|mm|millimet(?:er|re)s?",1),(r"см|сантиметр\w*|cm|centimet(?:er|re)s?",10),
-         (r"м|метр\w*|m|met(?:er|re)s?",1000),(r"км|километр\w*|km|kilomet(?:er|re)s?",1000000)),
+         (r"м|метр\w*|m|met(?:er|re)s?",1000),(r"км|километр\w*|km|kilomet(?:er|re)s?",1000000),
+         (r"дюйм\w*|inch(?:es)?",Decimal("25.4"))),
         ((r"г|грамм\w*|g|grams?",1),(r"кг|килограмм\w*|kg|kilograms?",1000),(r"т|тонн\w*|tonnes?",1000000)),
     ):
         present = [Decimal(scale) for pattern,scale in dimensions
                    if re.search(r"(?<!\w)(?:"+pattern+r")(?!\w)",text,re.I)]
         factors.update(a/b for a in present for b in present)
+    prefixes = {"":0,"м":-3,"m":-3,"к":3,"k":3,"М":6,"M":6,"Г":9,"G":9,"Т":12,"T":12}
+    for symbol in ("Вт(?:ч)?","W(?:h)?","Дж","J","Па","Pa","Гц","Hz","В","V"):
+        exponents = {prefixes[m[1]] for m in re.finditer(r"(?<!\w)([мmкkМMГGТT]?)(?:"+symbol+r")(?!\w)",text)}
+        factors.update(Decimal(10)**(p-q) for p in exponents for q in exponents)
     return factors
 
 
@@ -102,9 +107,12 @@ def _literal_inputs(code, inputs, rows, question, unit):
                 uses = [n for n in ast.walk(tree) if isinstance(n,ast.Name) and n.id==name and isinstance(n.ctx,ast.Load)]
                 if uses and all(scales_data(n) for n in uses):
                     continue
-        if (isinstance(parent,ast.BinOp) and isinstance(parent.op,ast.Div) and parent.right is expr
-                and number == term_count(parent.left)):
-            continue
+        if isinstance(parent,ast.BinOp):
+            other = parent.left if parent.right is expr else parent.right
+            count = term_count(other)
+            if ((isinstance(parent.op,ast.Div) and parent.right is expr and number == count)
+                    or (isinstance(parent.op,ast.Mult) and count and number*count==1)):
+                continue
         indices = checked.get(number, [])
         if len(indices) != 1:
             raise UnsourcedNumber(f"Строка {atom.lineno}: число {number} должно поступать из проверенного входа. "

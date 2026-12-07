@@ -33,6 +33,8 @@ def check():
     evidence=checked("result = values[0] - (-7.25)")
     assert evidence[2]["code_literals"] == [{"line":1, "value":"-7.25"}]
     assert not any("code_literals" in row for row in evidence[:2])
+    checked("result = values[0] / 1000","Пересчитай показания из кВт в МВт.","МВт")
+    checked("result = values[0] / 25.4","Какова длина в дюймах?","дюймы")
     try:
         _literal_inputs("result = values[0] * 13.75", ["13.75","13.75"], rows[:2], "", "")
     except UnsourcedNumber:
