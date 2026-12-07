@@ -239,13 +239,15 @@ def check_comparison_evidence():
 
 def check_truncated_json():
     from httpx import Request, Response
-    from openai import InternalServerError
+    from openai import APIError, InternalServerError
     from app import llm_client
 
     limited = InternalServerError("incomplete", response=Response(502,request=Request("POST","http://test/v1")),
                                   body={"error":{"code":"structured_output_failed","message":"finish_reason=length"}})
     verdict = Verdict(decision="ok",finding="Соответствует источнику.")
-    for failure in (limited,llm_client.IncompleteStructuredOutput("length")):
+    streamed = APIError("structured output was incomplete (finish_reason=length); increase the output budget",
+                        Request("POST","http://test/v1"),body=None)
+    for failure in (limited,streamed,llm_client.IncompleteStructuredOutput("length")):
         with patch.object(llm_client,"_structured",side_effect=[failure,verdict]) as call:
             assert llm_client.structured([],Verdict,max_tokens=200,timeout=20) == verdict
             assert [c.args[2] for c in call.call_args_list] == [200,528]

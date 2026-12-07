@@ -121,7 +121,7 @@ def _python_step(user_message, schema, goal, show_code, inputs):
         "по цитатам: у входа candidate смысл числа ещё требуется установить по исходной строке. "
         "Дай величинам и промежуточным результатам понятные имена. "
         "Если подтверждена только часть данных, оставь в расчёте эту часть и точно обозначь её в title."},
-        {"role":"user","content":json.dumps(data,ensure_ascii=False)}],program,on_code=show_code,max_tokens=2600,timeout=65)
+        {"role":"user","content":json.dumps(data,ensure_ascii=False)}],program,on_code=show_code,max_tokens=4000,timeout=85)
     return schema.model_validate(dict(goal=goal,review="ok",change="continue",finding="Найдены исходные значения для расчёта.",
         remaining=[dict(task=task.title,tool="python_analysis"),dict(task="Проверить результаты и источники",tool="finish")],
         function=dict(tool_name_discriminator="python_analysis",**task.model_dump())))

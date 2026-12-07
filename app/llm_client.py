@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 import httpx
-from openai import InternalServerError, OpenAI
+from openai import APIError, OpenAI
 from pydantic_core import from_json
 
 from .config import ANALYSIS_CODE_CHARS, get_settings
@@ -54,10 +54,13 @@ def structured(messages, schema, max_tokens=3000, *, on_code=None, timeout=None)
             break
         try:
             return _structured(messages,schema,limit,on_code=on_code,timeout=remaining)
-        except InternalServerError as exc:
+        except APIError as exc:
             body = exc.body or {}
             error = body.get("error",body) if isinstance(body,dict) else {}
-            if not isinstance(error,dict) or error.get("code") != "structured_output_failed" or "length" not in str(error.get("message","")):
+            exhausted = (isinstance(error,dict) and error.get("code")=="structured_output_failed"
+                         and "length" in str(error.get("message","")))
+            # vLLM may report the same truncation inside an HTTP 200 SSE stream.
+            if not exhausted and not ("structured output" in str(exc).lower() and "finish_reason=length" in str(exc)):
                 raise
         except IncompleteStructuredOutput:
             pass
