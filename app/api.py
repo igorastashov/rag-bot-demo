@@ -8,7 +8,9 @@ from queue import Queue
 import json
 import re
 import logging
+import os
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
@@ -43,6 +45,20 @@ app = FastAPI(title="Чат по документам", lifespan=lifespan)
 logger = logging.getLogger(__name__)
 COOKIE = "rag_workspace"
 answer_workers = ThreadPoolExecutor(max_workers=6, thread_name_prefix="answers")
+public_origin = urlsplit(os.getenv("DROP_RAG_PUBLIC_ORIGIN", "").rstrip("/"))
+if public_origin.geturl() and (
+    public_origin.scheme != "https" or not public_origin.hostname
+    or public_origin.username is not None or public_origin.path
+    or public_origin.query or public_origin.fragment
+):
+    raise ValueError("DROP_RAG_PUBLIC_ORIGIN must be an HTTPS origin, without a path or credentials.")
+
+
+def browser_origin(request: Request) -> str:
+    host = request.url.netloc.lower()
+    if host == public_origin.netloc.lower() and public_origin.hostname:
+        return f"https://{host}"
+    return f"{request.url.scheme}://{host}"
 
 
 @app.middleware("http")
@@ -50,9 +66,10 @@ async def private_api(request: Request, call_next):
     if not request.url.path.startswith("/api/"):
         return await call_next(request)
     origin = request.headers.get("origin")
-    if request.method == "POST" and origin and origin != str(request.base_url).rstrip("/"):
-        return JSONResponse({"detail": "Недоступно."}, 403)
-    response = await call_next(request)
+    if request.method == "POST" and origin and origin != browser_origin(request):
+        response = JSONResponse({"detail": "Недоступно."}, 403)
+    else:
+        response = await call_next(request)
     response.headers["Cache-Control"] = "private, no-store"
     return response
 
@@ -76,10 +93,14 @@ def owned_session(session_id: UUID, request: Request) -> str:
 
 
 def choose_session(request, response, new):
-    sid, token = workspace.open_session(request.cookies.get(COOKIE), new)
+    current = request.cookies.get(COOKIE)
+    sid, token = workspace.open_session(current, new)
+    secure = browser_origin(request).startswith("https://")
+    if secure and token is None:
+        token = current
     if token:
         response.set_cookie(COOKIE, token, max_age=365 * 86400, httponly=True,
-                            samesite="lax", secure=request.url.scheme == "https")
+                            samesite="lax", secure=secure)
     return {"id": sid}
 
 
