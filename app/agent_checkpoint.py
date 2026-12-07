@@ -36,7 +36,9 @@ def pause_report(trace, reason, checkpoint, *, resumable=True):
         readings = [f"{labels[i]} {value}" if i<len(labels) else str(value)
                     for i,value in enumerate(analysis["values"][:8])]
         calculated.append((f"P{number}", analysis["title"]+" · "+", ".join(readings)+" "+analysis["unit"]))
-    for ref, label in calculated:
+    # Other drafts may have reused the same disputed operand under another
+    # result ID. Leave all tentative numbers in the tool trace until review.
+    for ref, label in ([] if feedback else calculated):
         try:
             proof = result_quotes(ref, sources, computations, analyses)
         except ValueError:
@@ -92,5 +94,6 @@ def pause_report(trace, reason, checkpoint, *, resumable=True):
     if resumable:
         trace.checkpoint = checkpoint
     trace.start("pause", "Пауза" if resumable else "Работа остановлена")
-    trace.finish("pause", reason, partial_quotes=quotes, remaining=checkpoint["remaining"], resumable=resumable)
+    trace.finish("pause", reason, partial_quotes=quotes, remaining=checkpoint["remaining"], resumable=resumable,
+                 unresolved_calculation=bool(feedback))
     return "\n\n".join(text)

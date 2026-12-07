@@ -81,9 +81,12 @@ def check():
         assert "checkpoint" not in json.dumps(events) and "observations" not in json.dumps(events)
         saved = json.dumps(checkpoint, ensure_ascii=False, allow_nan=False)
         contested = json.loads(saved)
+        contested["calculations"]["C2"] = contested["calculations"]["C1"].copy()
         contested["calculations"]["C1"]["review_feedback"] = "Проверьте единицы в двух пачках."
-        interim = pause_report(Trace(lambda _:None),"Нужна сверка.",contested)
+        paused_trace = Trace(lambda _:None)
+        interim = pause_report(paused_trace,"Нужна сверка.",contested)
         assert "Проверьте единицы" in interim and "Промежуточный расчёт" not in interim
+        assert paused_trace.steps["pause"]["unresolved_calculation"] is True
 
         # Discovery order changed and a third document arrived. Existing D aliases must still resolve.
         docs.reverse()
