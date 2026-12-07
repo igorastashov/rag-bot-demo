@@ -121,6 +121,8 @@ def link_results(answer, draft_citations, sources, calculations, analyses, *, pl
 
     def attach(ref):
         leaves, deps = _lineage(ref, outputs)
+        if any(outputs[k].get("recheck_source") is not None for k in deps):
+            raise ValueError("Исходные строки этого расчёта отклонены. Укажите результат с исправленными данными.")
         used.update((k, outputs[k]) for k in deps)
         numbers = []
         for op in leaves:
@@ -153,7 +155,7 @@ def link_results(answer, draft_citations, sources, calculations, analyses, *, pl
         available = linked or (declared if len(segments) == 1 else set())
         matches = []
         for ref, result in outputs.items():
-            if not _matches(result, printed):
+            if result.get("recheck_source") is not None or not _matches(result, printed):
                 continue
             leaves, _ = _lineage(ref, outputs)
             inputs = {int(op["ref"][1:]) for op in leaves}

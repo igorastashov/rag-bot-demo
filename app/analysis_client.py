@@ -222,12 +222,12 @@ def analyze(action, sources, calculations, question, on_execute=None):
     payload = {"code": action.code, "values": inputs, "labels": [p.label for p in action.points], "result_labels":action.result_labels,
                "title": action.title, "unit": action.unit, "chart": action.chart,
                "chart_labels":action.chart_labels, "chart_unit":action.chart_unit}
+    if on_execute:
+        on_execute(rows)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(18)
         conn.connect(str(SOCKET))
         conn.sendall(json.dumps(payload, ensure_ascii=False).encode() + b"\n")
-        if on_execute:
-            on_execute(rows)
         with conn.makefile("rb") as reader:
             raw = reader.readline(1_000_000)
     reply = json.loads(raw)

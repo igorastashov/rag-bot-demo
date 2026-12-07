@@ -54,7 +54,7 @@ def check():
 def check_verification_contract():
     legacy = {"decision":"ok", "finding":"Ответ содержит фактические ошибки."}
     for schema, extras in [(Verdict,{}), (ArithmeticVerdict,{"reports_calculated_value":False}),
-                           (ChartVerdict,{"chart_matches_question":True})]:
+                           (ChartVerdict,{"chart_matches_question":True,"source_to_recheck":None})]:
         assert schema.model_validate({**extras,"correction":None}).correction is None
         for invalid in [legacy, {**legacy,"correction":None}, {"correction":"  "}, {}]:
             try:

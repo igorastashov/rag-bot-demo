@@ -196,6 +196,7 @@ class Verdict(Schema):
 
 class ChartVerdict(Verdict):
     chart_matches_question: bool = Field(description="Check the actual plotted values, units, labels, order and scope against the user's requested figure independently of the written answer.")
+    source_to_recheck: int | None = Field(ge=1, description="If a numerical input represents the wrong measure, period or object, give its original source number from operands.sources. Null for correct inputs, including a formula, axis, label or presentation mistake with the right inputs.")
 
 
 class ArithmeticVerdict(Verdict):
