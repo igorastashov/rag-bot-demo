@@ -112,7 +112,7 @@ class PythonAnalysis(Schema):
     """Run local numerical Python over cited inputs and optionally plot a series."""
     tool_name: ClassVar[str] = "python_analysis"
     points: list[DataPoint] = Field(min_length=1, max_length=32)
-    code: str = Field(min_length=1, max_length=ANALYSIS_CODE_CHARS, description="Plain numeric Python using tuple values in points order. Up to 40 assignments. Return the answer in result. If the requested graph shows another series, assign chart_values as well. Use values[0], sum(values), slices, mean, round, and at most one for x in values loop with numeric assignments. Inputs with scale=base are already converted. No Markdown, imports, points, dicts or print.")
+    code: str = Field(min_length=1, max_length=ANALYSIS_CODE_CHARS, description="Plain numeric Python using tuple values in points order. Up to 40 assignments. Return the answer in result. If the requested graph shows another series, assign chart_values as well. Use values[0], sum, slices, mean, round and at most one for x in values loop. To select a matching point use other_series[argmax(series)] or other_series[argmin(series)]. These return the first zero-based index of the extremum in a numeric list or tuple of 1–32 values. Inputs with scale=base are already converted. No if, Markdown, imports, points, dicts or print.")
     result_labels: list[str] = Field(default_factory=list,max_length=32,
         description="Ordered labels of the answer in result.")
     chart: Literal["none", "bar", "line"]

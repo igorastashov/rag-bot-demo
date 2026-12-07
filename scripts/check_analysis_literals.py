@@ -14,6 +14,7 @@ def check():
         _literal_inputs(code,inputs,evidence,question,unit)
         return evidence
     for code in ("result = values[0] / 1.129","result = values[0] / 1.373","result = values[0] / 1129e-3",
+                 "result = values[argmax([values[0], 903, 86])]",
                  "rate = 37.3\nresult = values[1] / (1 + rate / 100)",
                  "rate = 100\nresult = values[0] + rate",
                  "result = values[1] + 100","result = values[1] * 0.1","result = values[0] - 4",
@@ -35,6 +36,16 @@ def check():
     assert not any("code_literals" in row for row in evidence[:2])
     checked("result = values[0] / 1000","Пересчитай показания из кВт в МВт.","МВт")
     checked("result = values[0] / 25.4","Какова длина в дюймах?","дюймы")
+    checked("result = values[argmax(values[:2])]")
+    for code in ("if values[0] > values[1]:\n    position = 2\nresult = values[position]",
+                 "position = 2 if values[0] > values[1] else 0\nresult = values[position]",
+                 "result = [v for v in values if v > 2]"):
+        try:
+            checked(code)
+        except ValueError as exc:
+            assert not isinstance(exc, UnsourcedNumber) and "if" in str(exc) and "argmax" in str(exc), exc
+        else:
+            raise AssertionError(code)
     try:
         _literal_inputs("result = values[0] * 13.75", ["13.75","13.75"], rows[:2], "", "")
     except UnsourcedNumber:

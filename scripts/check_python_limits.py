@@ -65,6 +65,17 @@ def check_distinct_series():
 
 def check():
     check_distinct_series()
+    indexed = {"values":[str(i) for i in range(32)], "labels":[], "chart":"none"}
+    for code,expected in [("result = argmax(values)","31"), ("result = argmin(values)","0"),
+                          ("result = argmin([values[5],values[3],values[3]])","1")]:
+        assert worker.main({**indexed,"code":code})["values"] == [expected]
+    for arg in ("values[:0]", "values[0]", "[" + ",".join(["values[0]"]*33) + "]"):
+        try:
+            worker.main({**indexed,"code":f"result = argmax({arg})"})
+        except ValueError as exc:
+            assert "от 1 до 32" in str(exc), exc
+        else:
+            raise AssertionError(arg)
     code = grouped_program()
     labels = [f"Измерительная станция {i+1}, изменение после повторной калибровки" for i in range(8)]
     data = {"code":code, "values":[str(n) for n in range(24)], "labels":[str(i) for i in range(24)],

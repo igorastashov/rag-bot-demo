@@ -47,6 +47,20 @@ def check(live_repair=False):
     assert plotted["values"] == ["75.00"] and plotted["unit"]=="%" and plotted["png"]
     assert plotted["chart_values"] == [v for _,v in periods] and plotted["chart_unit"] == "л"
     assert plotted["chart_labels"] == [label for label,_ in periods] and plotted["labels"] == ["Изменение"]
+    # Absolute changes and relative changes give different leaders. Two relative
+    # changes tie; the first station must supply the companion measurement.
+    stations = [("Север",5,6,213), ("Восток",10,15,117), ("Центр",20,30,505), ("Запад",8,4,99)]
+    measurements = [(f"{station} {label}", values[col]) for col,label in
+                    enumerate(("исходный уровень","конечный уровень","резерв")) for station,*values in stations]
+    samples = [dict(ref="S1",label=label,quote=f"{label} {number}",value=str(number))
+               for label,number in measurements]
+    code = ("base = values[:4]\nlast = values[4:8]\nreserve = values[8:]\n"
+            "changes = [last[0]/base[0]-1,last[1]/base[1]-1,last[2]/base[2]-1,last[3]/base[3]-1]\n"
+            "leader = argmax(changes)\nlowest = argmin(changes)\n"
+            "result = [leader,reserve[leader],lowest,reserve[lowest]]")
+    paired = PythonAnalysis(points=samples, code=code, unit="", chart="none", title="Сравнить замеры")
+    answers = analyze(paired,[{"text":"\n".join(p["quote"] for p in samples)}],{},"Сопоставь относительное изменение и резерв.")
+    assert answers["values"] == ["1","117","3","99"]
     series = run_python("result = 0\nfor x in values:\n    result += x",chart="none",result_labels=[])
     assert series["values"] == ["67"] and series["cells"][-1]["values"] == ["67"]
     assert run_python("result = sum(v / 2 for v in values)",chart="none",result_labels=[])["values"]==["33.5"]

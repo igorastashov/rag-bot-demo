@@ -48,9 +48,22 @@ def _literal_inputs(code, inputs, rows, question, unit):
         tree = ast.parse(code)
     except SyntaxError:
         return  # The worker returns its usual line/column diagnostic.
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.If, ast.IfExp)) or isinstance(node, ast.comprehension) and node.ifs:
+            line = node.ifs[0].lineno if isinstance(node, ast.comprehension) else node.lineno
+            raise ValueError(f"Строка {line}: if недоступен. Для позиции экстремума используйте argmax(ряд) или argmin(ряд). Индекс с 0, при равенстве первый.")
     parents = {child:parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    def integer_indices(expr):
+        if isinstance(expr, ast.Constant) and type(expr.value) is int:
+            yield expr
+        elif isinstance(expr, (ast.BinOp, ast.UnaryOp, ast.Slice)):
+            for child in ast.iter_child_nodes(expr):
+                yield from integer_indices(child)
+
+    # Measurements passed to argmax/argmin inside a subscript are still data.
+    # Only the integer offsets and slice bounds themselves are structural.
     index_literals = {part for sub in ast.walk(tree) if isinstance(sub,ast.Subscript)
-                      for part in ast.walk(sub.slice) if isinstance(part,ast.Constant) and type(part.value) is int}
+                      for part in integer_indices(sub.slice)}
     checked = {}
     for i, value in enumerate(inputs):
         checked.setdefault(Decimal(value), []).append(i)

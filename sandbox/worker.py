@@ -13,8 +13,19 @@ import textwrap
 CODE_CHARS = 4096
 MAX_ASSIGNMENTS = 40
 MAX_AST_NODES = 550
+
+
+def _extreme_index(series, choose):
+    if not isinstance(series, (list, tuple)) or not 1 <= len(series) <= 32:
+        raise ValueError("Для argmax и argmin нужен числовой ряд от 1 до 32 значений")
+    numbers = [Decimal(value) for value in _numbers(series)]
+    return choose(range(len(numbers)), key=numbers.__getitem__)
+
+
 FUNCTIONS = {"sum": sum, "min": min, "max": max, "len": len, "round": round, "abs": abs,
-             "mean": statistics.mean, "median": statistics.median}
+             "mean": statistics.mean, "median": statistics.median,
+             "argmax": lambda series: _extreme_index(series, max),
+             "argmin": lambda series: _extreme_index(series, min)}
 ALLOWED = (ast.Module, ast.Assign, ast.Expr, ast.Name, ast.Load, ast.Store, ast.Constant, ast.List,
            ast.Tuple, ast.Subscript, ast.Slice, ast.ListComp, ast.GeneratorExp, ast.comprehension, ast.Call,
            ast.BinOp, ast.UnaryOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.USub, ast.UAdd, ast.For, ast.AugAssign)
@@ -85,6 +96,10 @@ def evaluate(code, values, cells=None, *, plot=None):
         raise ValueError(f"Упростите выражения: допустимо до {MAX_AST_NODES} узлов программы")
     if sum(isinstance(n, (ast.Assign, ast.AugAssign)) for n in nodes) > MAX_ASSIGNMENTS:
         raise ValueError(f"Допустимо до {MAX_ASSIGNMENTS} присваиваний вместе с result")
+    for node in nodes:
+        if isinstance(node, (ast.If, ast.IfExp)) or isinstance(node, ast.comprehension) and node.ifs:
+            line = node.ifs[0].lineno if isinstance(node, ast.comprehension) else node.lineno
+            raise ValueError(f"Строка {line}: if недоступен. Для позиции экстремума используйте argmax(ряд) или argmin(ряд). Индекс с 0, при равенстве первый.")
     reserved = {*FUNCTIONS, "values", "checked_op", "decimal_literal"}
     for n in nodes:
         if not isinstance(n, ALLOWED):
@@ -104,7 +119,7 @@ def evaluate(code, values, cells=None, *, plot=None):
                 or any(isinstance(c,(ast.ListComp,ast.GeneratorExp)) for c in ast.walk(n))):
             raise ValueError(f"Строка {n.lineno}: используйте for x in values с числовыми присваиваниями внутри.")
         if isinstance(n, ast.Call) and (not isinstance(n.func, ast.Name) or n.func.id not in FUNCTIONS or n.keywords):
-            raise ValueError("Доступны sum, min, max, mean, median, len, round, abs")
+            raise ValueError("Доступны sum, min, max, argmin, argmax, mean, median, len, round, abs")
         if isinstance(n,(ast.ListComp,ast.GeneratorExp)) and (len(n.generators) != 1 or
                 any(isinstance(c,(ast.ListComp,ast.GeneratorExp)) for c in ast.walk(n.elt))):
             raise ValueError("Разрешён один проход по values")
