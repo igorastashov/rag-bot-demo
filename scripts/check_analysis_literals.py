@@ -23,7 +23,7 @@ def check():
         except UnsourcedNumber:
             continue
         raise AssertionError(code)
-    for code in ("result = round(sum(values[0:3:2]), -2)",
+    for code in ("result = round(sum(values[0:3:2]), -2)", "result = values[8 - 7]",
                  "result = (values[0]+values[1]+values[2])/3",
                  "result = (1+values[1]/100)*values[0]",
                  "half = sum(v / 2 for v in values)\nresult = half",

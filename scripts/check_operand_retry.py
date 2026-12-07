@@ -41,7 +41,7 @@ def check():
         on_execute(rows)
         return dict(code=action.code,operands=rows,values=[str(values[0]-values[1])],
                     chart=action.chart,unit=action.unit,title=action.title)
-    def register(groups,sources,*args):
+    def register(groups,sources,*args,**kwargs):
         assert len(sources) == 1
         sources[0]["verified_inputs"] = [dict(value="31",quote=left,label="остаток")]
         return [{"query":groups[0][1],"цитаты":[{"ref":"S1","input_ref":"S1.1","value":"31","цитата":left}]}]

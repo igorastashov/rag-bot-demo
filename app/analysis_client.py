@@ -44,6 +44,8 @@ def _literal_inputs(code, inputs, rows, question, unit):
     except SyntaxError:
         return  # The worker returns its usual line/column diagnostic.
     parents = {child:parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    index_literals = {part for sub in ast.walk(tree) if isinstance(sub,ast.Subscript)
+                      for part in ast.walk(sub.slice) if isinstance(part,ast.Constant) and type(part.value) is int}
     checked = {}
     for i, value in enumerate(inputs):
         checked.setdefault(Decimal(value), []).append(i)
@@ -76,7 +78,7 @@ def _literal_inputs(code, inputs, rows, question, unit):
                 isinstance(other,ast.Constant) and other.value==1 and scales_data(operation))
 
     for atom in ast.walk(tree):
-        if not isinstance(atom,ast.Constant) or type(atom.value) not in (int,float):
+        if not isinstance(atom,ast.Constant) or type(atom.value) not in (int,float) or atom in index_literals:
             continue
         expr = atom
         parent = parents.get(expr)
@@ -85,13 +87,10 @@ def _literal_inputs(code, inputs, rows, question, unit):
             raise UnsourcedNumber(f"Строка {atom.lineno}: числовой литерал потерял точность. Передайте точное значение через values[i].")
         if isinstance(parent,ast.UnaryOp) and isinstance(parent.op,(ast.USub,ast.UAdd)):
             if isinstance(parent.op,ast.USub):
-                number = -number
+                number = number.copy_negate()
             expr, parent = parent, parents.get(parent)
-        if type(atom.value) is int and (
-            (isinstance(parent,ast.Subscript) and parent.slice is expr) or isinstance(parent,ast.Slice) or
-            (isinstance(parent,ast.Call) and isinstance(parent.func,ast.Name) and parent.func.id=="round"
-             and len(parent.args)==2 and parent.args[1] is expr)
-        ):
+        if (type(atom.value) is int and isinstance(parent,ast.Call) and isinstance(parent.func,ast.Name)
+                and parent.func.id=="round" and len(parent.args)==2 and parent.args[1] is expr):
             continue
         if number in (0,1,-1):
             continue
