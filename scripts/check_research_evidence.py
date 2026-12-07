@@ -44,6 +44,11 @@ def check():
     assert selected.page==5
     done = [{"tool":"read_page","arguments":selected.model_dump()}]
     assert _inspect_target(groups,done,pages,{"shipment":"D1"},missing_only=True).page==8
+    records = [dict(document_id="shipment",text="Вес брутто 43,7 кг.\nКонтрольная масса 38,5 кг."),
+               dict(document_id="other",text="Высота 38,5 м.")]
+    refs = research_evidence.locate_review_values("Проверьте 38,5 и 61,1 по исходному журналу.",records,[1])
+    assert refs==["S1.1"] and records[0]["verified_inputs"][0]["value"]=="38,5"
+    assert "verified_inputs" not in records[1]
 
 
 if __name__=="__main__":

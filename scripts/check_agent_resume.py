@@ -5,6 +5,8 @@ from unittest.mock import patch
 
 from app import document_agent, rag_pipeline
 from app.agent_tools import Verdict
+from app.agent_checkpoint import pause_report
+from app.retrieval import Trace
 
 
 def check():
@@ -78,6 +80,10 @@ def check():
         assert "21" in partial.content and {q["quote"] for q in partial.citations} == set(rows)
         assert "checkpoint" not in json.dumps(events) and "observations" not in json.dumps(events)
         saved = json.dumps(checkpoint, ensure_ascii=False, allow_nan=False)
+        contested = json.loads(saved)
+        contested["calculations"]["C1"]["review_feedback"] = "Проверьте единицы в двух пачках."
+        interim = pause_report(Trace(lambda _:None),"Нужна сверка.",contested)
+        assert "Проверьте единицы" in interim and "Промежуточный расчёт" not in interim
 
         # Discovery order changed and a third document arrived. Existing D aliases must still resolve.
         docs.reverse()

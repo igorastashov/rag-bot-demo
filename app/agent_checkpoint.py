@@ -26,13 +26,16 @@ def pause_report(trace, reason, checkpoint, *, resumable=True):
     text = [reason]
     quotes = []
     completed = []
-    calculated = [(k,c["expression"]) for k,c in computations.items()][-2:]
-    if analyses:
-        analysis = analyses[-1]
+    all_results = [*computations.values(),*analyses]
+    feedback = list(dict.fromkeys(r["review_feedback"] for r in all_results if r.get("review_feedback")))
+    calculated = [(k,c["expression"]) for k,c in computations.items() if not c.get("review_feedback")][-2:]
+    valid_series = [(n,a) for n,a in enumerate(analyses,1) if not a.get("review_feedback") and not a.get("plot_rejected")]
+    if valid_series:
+        number, analysis = valid_series[-1]
         labels = analysis.get("labels") or []
         readings = [f"{labels[i]} {value}" if i<len(labels) else str(value)
                     for i,value in enumerate(analysis["values"][:8])]
-        calculated.append((f"P{len(analyses)}", analysis["title"]+" · "+", ".join(readings)+" "+analysis["unit"]))
+        calculated.append((f"P{number}", analysis["title"]+" · "+", ".join(readings)+" "+analysis["unit"]))
     for ref, label in calculated:
         try:
             proof = result_quotes(ref, sources, computations, analyses)
@@ -43,7 +46,7 @@ def pause_report(trace, reason, checkpoint, *, resumable=True):
             completed.append(f"{label} {links}")
             quotes.extend(proof)
     if completed:
-        text.extend(["Выполненные расчёты", *("- "+s for s in completed)])
+        text.extend(["Промежуточный расчёт", *("- "+s for s in completed)])
     elif sources:
         # A retrieved page alone cannot attest to a claim. Show only a literal
         # that was actually selected and can be found again in the saved source.
@@ -77,7 +80,9 @@ def pause_report(trace, reason, checkpoint, *, resumable=True):
         if completed:
             text.extend(["Найдено в источниках", *("- "+s for s in completed)])
     latest = checkpoint["observations"][-1] if checkpoint["observations"] else {}
-    if latest.get("error"):
+    if feedback:
+        text.append("Проверка расчёта: "+feedback[-1])
+    elif latest.get("error"):
         text.append("Последний шаг: "+latest["error"][:360])
     tasks = [s["task"] for s in checkpoint["remaining"]]
     if tasks:

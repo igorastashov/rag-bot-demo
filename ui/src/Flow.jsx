@@ -49,7 +49,7 @@ function SearchFlow({steps, renderDetails}) {
 }
 
 export function AnalysisFigures({ steps = [], sources = [], onSource }) {
-  return steps.filter(s => s.analysis?.png && !s.analysis.plot_rejected).map(s => {
+  return steps.filter(s => s.analysis?.png && !s.analysis.plot_rejected && !s.analysis.review_feedback).map(s => {
     const a = s.analysis;
     const values = a.chart_values || a.values;
     const labels = a.chart_labels || a.labels;

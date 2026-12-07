@@ -147,6 +147,50 @@ def text_numbers(hits, query, include_pages):
                 emitted += 1
 
 
+def locate_review_values(feedback, sources, reviewed):
+    """Reopen candidate measurements named by the reviewer at their printed locations."""
+    measurements = set()
+    for token in _NUMBERS.findall(feedback):
+        try:
+            measurements.add(numeric(token))
+        except ValueError:
+            continue
+    occurrences = {v:[] for v in measurements}
+    for n in reviewed:
+        src = sources[n-1]
+        fields = ("table","layout") if src.get("kind")=="page" else ("text",)
+        for field in fields:
+            body = src.get(field) or ""
+            for line in body.splitlines():
+                quote = " ".join(line.split())
+                if not 0<len(quote)<=300:
+                    continue
+                for token in _NUMBERS.finditer(line):
+                    try:
+                        value = numeric(token[0])
+                    except ValueError:
+                        continue
+                    if value in occurrences:
+                        occurrences[value].append((n,quote,token[0]))
+    located = []
+    for matches in sorted(occurrences.values(),key=len):
+        for n,quote,token in matches[:6]:
+            try:
+                _, proof = _operand(Operand(ref=f"S{n}",quote=quote,value=token),sources,{},"")
+            except ValueError:
+                continue
+            bucket = sources[n-1].setdefault("verified_inputs",[])
+            i = next((i for i,v in enumerate(bucket) if v["quote"]==quote and v["value"]==proof["value"]),len(bucket))
+            if i==len(bucket):
+                bucket.append({"quote":quote,"value":proof["value"],"label":"Строка для проверки замечания","candidate":True})
+            ref = f"S{n}.{i+1}"
+            if ref not in located:
+                located.append(ref)
+            if len(located)>=20:
+                return located
+    return located
+
+
 def summarize_searches(groups, sources, seconds=55, *, numerical=False):
     end = monotonic()+seconds
     pending = []
