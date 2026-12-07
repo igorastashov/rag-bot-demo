@@ -173,8 +173,8 @@ def link_results(answer, draft_citations, sources, calculations, analyses, *, pl
                 linked.update(missing)
         lines.append(line)
     answer = "".join(lines)
-    if plot and not any(k.startswith("P") for k in used):
-        charts = [key for key, result in outputs.items() if key.startswith("P") and result.get("png")]
+    if plot and not any(k.startswith("P") and v.get("png") and not v.get("plot_rejected") for k,v in used.items()):
+        charts = [key for key, result in outputs.items() if key.startswith("P") and result.get("png") and not result.get("plot_rejected")]
         if len(charts) == 1:
             numbers = attach(charts[0])
             missing = [n for n in numbers if f"[{n}]" not in answer]

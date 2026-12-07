@@ -48,7 +48,27 @@ class NumericExpressions(ast.NodeTransformer):
         return node
 
 
-def evaluate(code, values, cells=None):
+def _grounded(expr, names):
+    """Each plotted item must read the input data, including inside comprehensions."""
+    if isinstance(expr, ast.Name):
+        return expr.id in names
+    if isinstance(expr, (ast.List, ast.Tuple)):
+        return bool(expr.elts) and all(_grounded(item, names) for item in expr.elts)
+    if isinstance(expr, (ast.GeneratorExp, ast.ListComp)):
+        return _grounded(expr.elt, names | {expr.generators[0].target.id})
+    if isinstance(expr, ast.Subscript):
+        return _grounded(expr.value, names)
+    if isinstance(expr, ast.Call):
+        args = expr.args[:1] if expr.func.id == "round" else expr.args
+        return any(_grounded(arg, names) for arg in args)
+    if isinstance(expr, ast.BinOp):
+        return _grounded(expr.left, names) or _grounded(expr.right, names)
+    if isinstance(expr, ast.UnaryOp):
+        return _grounded(expr.operand, names)
+    return False
+
+
+def evaluate(code, values, cells=None, *, plot=None):
     if not isinstance(code, str) or not code.strip() or len(code) > CODE_CHARS:
         raise ValueError(f"Допустимая длина программы от 1 до {CODE_CHARS} символов")
     try:
@@ -94,9 +114,11 @@ def evaluate(code, values, cells=None):
     if sum(isinstance(n,ast.For) for n in tree.body) > 1:
         raise ValueError("Разрешён один цикл for x in values.")
     dependent = {"values"}
+    grounded = {"values"}
     def dependency(stmt):
         if isinstance(stmt,ast.For):
             dependent.add(stmt.target.id)
+            grounded.add(stmt.target.id)
             for inner in stmt.body:
                 dependency(inner)
             return
@@ -109,6 +131,10 @@ def evaluate(code, values, cells=None):
             dependent.add(name)
         else:
             dependent.discard(name)
+        if _grounded(stmt.value, grounded) or (isinstance(stmt, ast.AugAssign) and name in grounded):
+            grounded.add(name)
+        else:
+            grounded.discard(name)
     for stmt in tree.body:
         dependency(stmt)
     if "result" not in dependent:
@@ -127,6 +153,13 @@ def evaluate(code, values, cells=None):
             except ValueError:
                 continue
             cells.append({"line":assignment.lineno,"name":name,"values":values_at_line})
+    if plot is not None:
+        field = "chart_values" if "chart_values" in scope else "result"
+        if field not in grounded:
+            raise ValueError(f"Каждая точка {field} должна вычисляться из проверенных values")
+        if field == "chart_values" and not isinstance(scope[field], (tuple, list)):
+            raise ValueError("Для chart_values передайте ряд значений")
+        plot.update(values=_numbers(scope[field]), separate=field=="chart_values", inputs=scope[field] is scope["values"])
     return _numbers(scope["result"])
 
 
@@ -190,15 +223,32 @@ def main(req):
     if not 1 <= len(values) <= 32:
         raise ValueError("Превышен размер набора")
     cells = []
-    result = evaluate(req["code"], values, cells)
+    plot = {} if req["chart"] != "none" else None
+    result = evaluate(req["code"], values, cells, plot=plot)
+    if req["chart"] == "line" and len(plot["values"]) < 2:
+        raise ValueError("Для линии нужны минимум две точки. Для временного ряда передайте chart_values и chart_unit отдельно от итогового result.")
     labels = req.get("result_labels") or (req["labels"] if len(result)==len(values) else [])
     if labels and (len(labels)!=len(result) or not all(isinstance(s,str) and 0<len(s.strip())<=80 for s in labels)):
         raise ValueError(f"Результатов {len(result)}; передайте столько же непустых подписей в result_labels.")
     reply = {"values": result, "cells": cells,"labels":labels}
-    if req["chart"] != "none":
-        if not labels:
-            raise ValueError(f"Для графика передайте result_labels: по одной подписи на каждое из {len(result)} выходных значений.")
-        reply["png"] = draw(req["chart"], labels, result, req["title"], req["unit"])
+    if plot is not None:
+        unit = req.get("chart_unit")
+        chart_labels = req.get("chart_labels")
+        if plot["separate"]:
+            if not isinstance(unit, str):
+                raise ValueError("Укажите в chart_unit единицу измерения ряда chart_values")
+            if not chart_labels and plot["inputs"]:
+                chart_labels = req["labels"]
+        else:
+            if unit is not None and unit != req["unit"]:
+                raise ValueError("Для графика в другой единице вычислите отдельный ряд chart_values")
+            unit = req["unit"]
+            chart_labels = chart_labels or labels
+        if not chart_labels or len(chart_labels) != len(plot["values"]) or not all(
+                isinstance(s, str) and 0 < len(s.strip()) <= 80 for s in chart_labels):
+            raise ValueError("Укажите по одной подписи chart_labels на каждую точку графика. Для графика по result можно использовать result_labels.")
+        reply.update(chart_values=plot["values"], chart_labels=chart_labels, chart_unit=unit,
+                     png=draw(req["chart"], chart_labels, plot["values"], req["title"], unit))
     return reply
 
 

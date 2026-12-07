@@ -22,7 +22,49 @@ def grouped_program():
     return "\n".join([*code, "result = [" + ", ".join(outputs) + "]"])
 
 
+def check_distinct_series():
+    measured = ["12", "19", "15", "21"]
+    periods = ["Утро", "Полдень", "Вечер", "Ночь"]
+    data = {"code":"chart_values = values\nresult = (values[-1]-values[0])/values[0]*100",
+            "values":measured, "labels":periods, "result_labels":["Прирост"],
+            "title":"Объём по сменам", "chart":"line", "chart_unit":"л", "unit":"%"}
+    save = Figure.savefig
+
+    def check_line(fig, output, **options):
+        ax = fig.axes[0]
+        assert ax.lines[0].get_ydata().tolist() == [12,19,15,21]
+        assert [t.get_text() for t in ax.get_xticklabels()] == periods and ax.get_ylabel()=="л"
+        return save(fig, output, **options)
+
+    with patch.object(Figure, "savefig", check_line):
+        reply = worker.main(data)
+    assert reply["labels"] == ["Прирост"] and reply["values"] == ["75.00"]
+    assert (reply["chart_values"],reply["chart_labels"],reply["chart_unit"]) == (measured,periods,"л")
+    assert reply["cells"][0]["name"] == "chart_values" and reply["cells"][0]["values"] == measured
+    transformed = {**data, "code":"chart_values = [values[0], values[-1]]\nresult = sum(values)",
+                   "chart_labels":["Старт","Финиш"]}
+    selected = worker.main(transformed)
+    assert selected["chart_values"] == ["12","21"] and selected["chart_labels"] == ["Старт","Финиш"]
+    invalid = [
+        ({**data, "code":"result = (values[-1]-values[0])/values[0]*100", "chart_unit":"%"}, "две точки"),
+        ({**data, "chart_unit":None}, "chart_unit"),
+        ({**data, "chart_labels":["Старт"]}, "подписи"),
+        ({**transformed, "chart_labels":[]}, "подписи"),
+        ({**data, "code":"result = sum(values)\nchart_values = [12,19,15,21]"}, "проверенных values"),
+        ({**data, "code":"result = sum(values)\nchart_values = [values[0], 1, values[2], values[3]]"}, "проверенных values"),
+        ({**data, "code":"result = sum(values)\nchart_values = [1 for x in values]"}, "проверенных values"),
+    ]
+    for request,message in invalid:
+        try:
+            worker.main(request)
+        except ValueError as exc:
+            assert message in str(exc), exc
+        else:
+            raise AssertionError(message)
+
+
 def check():
+    check_distinct_series()
     code = grouped_program()
     labels = [f"Измерительная станция {i+1}, изменение после повторной калибровки" for i in range(8)]
     data = {"code":code, "values":[str(n) for n in range(24)], "labels":[str(i) for i in range(24)],

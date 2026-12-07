@@ -49,13 +49,16 @@ function SearchFlow({steps, renderDetails}) {
 }
 
 export function AnalysisFigures({ steps = [], sources = [], onSource }) {
-  return steps.filter(s => s.analysis?.png).map(s => {
+  return steps.filter(s => s.analysis?.png && !s.analysis.plot_rejected).map(s => {
     const a = s.analysis;
+    const values = a.chart_values || a.values;
+    const labels = a.chart_labels || a.labels;
     return <figure className="analysis-figure" key={s.id}>
       <img alt={a.title} src={'data:image/png;base64,' + a.png} />
-      <figcaption><details><summary>Значения и источники</summary>
-        <table><thead><tr><th>Результат</th><th>{a.unit || 'Значение'}</th></tr></thead>
-          <tbody>{a.values.map((v,i)=><tr key={i}><th>{a.labels?.[i] || (a.values.length===a.operands.length ? a.operands[i].label : a.title)}</th><td>{v}</td></tr>)}</tbody></table>
+      <figcaption>{steps.some(step => step.id==='answer' && step.outcome==='partial') && <small>График ожидает проверки</small>}
+        <details><summary>Значения и источники</summary>
+        <table><thead><tr><th>На графике</th><th>{(a.chart_unit ?? a.unit) || 'Значение'}</th></tr></thead>
+          <tbody>{values.map((v,i)=><tr key={i}><th>{labels?.[i] || (values.length===a.operands.length ? a.operands[i].label : a.title)}</th><td>{v}</td></tr>)}</tbody></table>
         <table><thead><tr><th>Исходные данные</th><th>В источнике</th></tr></thead>
           <tbody>{a.operands.map((op,i) => {const refs = op.sources || (/^S\d+$/.test(op.ref) ? [Number(op.ref.slice(1))] : []);
             return <tr key={i}><th>{op.label}</th><td>{op.value} {refs.filter(n=>sources[n-1]).map(n=>

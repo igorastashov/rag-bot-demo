@@ -36,6 +36,17 @@ def check(live_repair=False):
             raise AssertionError(code)
     graph = run_python("result = [values[1]-values[0], values[3]-values[2]]")
     assert graph["values"] == ["6","-7"] and graph["labels"]==["I","II"] and graph["png"]
+    assert (graph["chart_values"],graph["chart_labels"],graph["chart_unit"]) == (graph["values"],graph["labels"],"ед.")
+    volumes = dict(text="I: 12 л. II: 19 л. III: 15 л. IV: 21 л.")
+    periods = [("I","12"),("II","19"),("III","15"),("IV","21")]
+    series_points = [dict(ref="S1",label=p,quote=f"{p}: {v} л",value=v) for p,v in periods]
+    request = PythonAnalysis(points=series_points, title="Замеры по периодам", unit="%", chart="line",
+                             chart_unit="л", result_labels=["Изменение"],
+                             code="chart_values = values\nresult = (values[-1]-values[0])/values[0]*100")
+    plotted = analyze(request,[volumes],{},"Покажи ряд измерений и рост в процентах.")
+    assert plotted["values"] == ["75.00"] and plotted["unit"]=="%" and plotted["png"]
+    assert plotted["chart_values"] == [v for _,v in periods] and plotted["chart_unit"] == "л"
+    assert plotted["chart_labels"] == [label for label,_ in periods] and plotted["labels"] == ["Изменение"]
     series = run_python("result = 0\nfor x in values:\n    result += x",chart="none",result_labels=[])
     assert series["values"] == ["67"] and series["cells"][-1]["values"] == ["67"]
     assert run_python("result = sum(v / 2 for v in values)",chart="none",result_labels=[])["values"]==["33.5"]

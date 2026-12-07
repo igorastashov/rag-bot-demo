@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from app import research_evidence
 from app.agent_tools import Operand, _operand
+from app.document_agent import _inspect_target
 
 
 def check():
@@ -36,6 +37,13 @@ def check():
         read = research_evidence.summarize_searches([("D1","высота",[note])],[note])
     assert [v["value"] for v in note["verified_inputs"]]==["180","176"]
     assert all(v["candidate"] for v in read[0]["цитаты"])
+    groups = [{"цитаты":[{"input_ref":"S1.1"}],"найденные источники":["S1"],"query":"Масса тары"},
+              {"цитаты":[{"input_ref":"S2.1","candidate":True}],"найденные источники":["S2","S3"],"query":"Вес изделий"}]
+    pages = [dict(document_id="shipment",page=i) for i in (3,5,8)]
+    selected = _inspect_target(groups,[],pages,{"shipment":"D1"},missing_only=True)
+    assert selected.page==5
+    done = [{"tool":"read_page","arguments":selected.model_dump()}]
+    assert _inspect_target(groups,done,pages,{"shipment":"D1"},missing_only=True).page==8
 
 
 if __name__=="__main__":

@@ -136,9 +136,11 @@ def analyze(action, sources, calculations, question, on_execute=None):
         value, ref = _operand(p, sources, calculations, question)
         inputs.append(str(value))
         rows.append({**ref, "label": p.label, "sources": sorted(set(operand_sources(ref["ref"], calculations)))})
-    _literal_inputs(action.code, inputs, rows, question, action.unit)
+    units = " ".join(u for u in (action.unit, action.chart_unit if action.chart != "none" else None) if u)
+    _literal_inputs(action.code, inputs, rows, question, units)
     payload = {"code": action.code, "values": inputs, "labels": [p.label for p in action.points], "result_labels":action.result_labels,
-               "title": action.title, "unit": action.unit, "chart": action.chart}
+               "title": action.title, "unit": action.unit, "chart": action.chart,
+               "chart_labels":action.chart_labels, "chart_unit":action.chart_unit}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(18)
         conn.connect(str(SOCKET))
@@ -157,5 +159,13 @@ def analyze(action, sources, calculations, question, on_execute=None):
         if action.result_labels:
             raise ValueError("Для подписей производных результатов требуется обновить числовую песочницу.")
         reply["labels"] = payload["labels"] if len(inputs)==len(reply["values"]) else []
+    if action.chart != "none" and "chart_values" not in reply:
+        # A legacy worker rendered result regardless of a chart_values assignment.
+        if action.chart_unit is not None or action.chart_labels or any(
+                isinstance(node, ast.Name) and node.id == "chart_values" for node in ast.walk(ast.parse(action.code))):
+            raise ValueError("Для отдельного ряда графика требуется обновить числовую песочницу.")
+        if action.chart == "line" and len(reply["values"]) < 2:
+            raise ValueError("Для линии нужны минимум две точки. Передайте отдельный ряд chart_values.")
+        reply.update(chart_values=reply["values"], chart_labels=reply["labels"], chart_unit=action.unit)
     return {**reply, "code": action.code, "operands": rows, "title": action.title,
             "unit": action.unit, "chart": action.chart}

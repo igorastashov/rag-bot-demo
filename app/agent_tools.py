@@ -109,17 +109,21 @@ class DataPoint(Operand):
 
 
 class PythonAnalysis(Schema):
-    """Run local numerical Python over a cited series and optionally plot its result."""
+    """Run local numerical Python over cited inputs and optionally plot a series."""
     tool_name: ClassVar[str] = "python_analysis"
     points: list[DataPoint] = Field(min_length=1, max_length=32)
-    code: str = Field(min_length=1, max_length=ANALYSIS_CODE_CHARS, description="Plain numeric Python using tuple values in points order. Up to 40 assignments. End with result = expression. Use values[0], sum(values), slices, mean, round, and at most one for x in values loop with numeric assignments. Inputs with scale=base are already converted. No Markdown, imports, points, dicts or print.")
+    code: str = Field(min_length=1, max_length=ANALYSIS_CODE_CHARS, description="Plain numeric Python using tuple values in points order. Up to 40 assignments. Return the answer in result. If the requested graph shows another series, assign chart_values as well. Use values[0], sum(values), slices, mean, round, and at most one for x in values loop with numeric assignments. Inputs with scale=base are already converted. No Markdown, imports, points, dicts or print.")
     result_labels: list[str] = Field(default_factory=list,max_length=32,
-        description="Ordered names of OUTPUT categories. Required for a plot when derived categories differ from input points.")
+        description="Ordered labels of the answer in result.")
     chart: Literal["none", "bar", "line"]
+    chart_labels: list[str] = Field(default_factory=list, max_length=32,
+        description="Ordered labels of plotted points. chart_values = values uses the input labels by default. Label derived series explicitly.")
+    chart_unit: str | None = Field(default=None, max_length=60,
+        description="Unit of the plotted series. Required for a separate chart_values series, including an empty string for dimensionless quantities.")
     title: str = Field(min_length=1, max_length=120)
     unit: str = Field(max_length=60)
 
-    @field_validator("result_labels")
+    @field_validator("result_labels", "chart_labels")
     @classmethod
     def label_lengths(cls, labels):
         if any(not label.strip() or len(label)>80 for label in labels):
@@ -180,6 +184,10 @@ class Plan(Schema):
 class Verdict(Schema):
     decision: Literal["ok", "feedback"]
     finding: str = Field(min_length=1, description="Brief reason. Put the specific issue and needed correction first.")
+
+
+class ChartVerdict(Verdict):
+    chart_matches_question: bool = Field(description="Check the actual plotted values, units, labels, order and scope against the user's requested figure independently of the written answer.")
 
 
 class ArithmeticVerdict(Verdict):
