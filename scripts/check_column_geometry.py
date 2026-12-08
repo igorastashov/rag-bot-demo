@@ -3,6 +3,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pdfplumber
+
 from app import column_comparison as cc
 from app import page_marks
 
@@ -20,6 +22,18 @@ def check():
         with patch.object(page_marks,"page_words",return_value=words):
             marks=page_marks.locate("qa","columns",5,[header],"","full",exact_only=True)["marks"]
         assert [m["text"] for m in marks]==[" ".join(tokens) for tokens,_ in table[0]]
+        with pdfplumber.open(fixture, pages=[5]) as pdf:
+            rows = pdf.pages[0].extract_text(layout=True).splitlines()
+        a = next(i for i,row in enumerate(rows) if "Sample A" in row)
+        b = next(i for i,row in enumerate(rows) if "Night" in row)
+        layout_quote = "\n".join(rows[a:b+1]).strip()
+        with patch.object(page_marks,"page_words",return_value=[]):
+            result = page_marks.locate("qa", "columns", 5, [layout_quote], "", "full", exact_only=True)
+            false_quote = layout_quote.replace("Sample A", "Sample Z")
+            assert not page_marks.locate("qa", "columns", 5, [false_quote], "", "full", exact_only=True)["marks"]
+        layout_mark, = result["marks"]
+        assert layout_mark["text"] == " ".join(layout_quote.split())
+        assert all(0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1 for x0,y0,x1,y1 in layout_mark["boxes"])
     with patch.object(cc,"original",return_value=(fixture,True)):
         def compare(page,a,b):
             return cc.compare("test","survey",page,a,b)[2]

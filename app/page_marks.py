@@ -14,6 +14,7 @@ import pypdfium2 as pdfium
 import pdfplumber
 from PIL import Image
 
+from .citations import _literal
 from .page_evidence import original, render, BOX
 from .document_text import _pdfium_lock, scan_with_caption
 
@@ -189,6 +190,47 @@ def _quoted_cells(anchor, tables, words):
     return marked
 
 
+def _layout_marks(sid, doc, page, anchors, region):
+    """Map an exact layout quote to its printed words without flattening table columns."""
+    from .column_comparison import _viewport
+
+    path, is_pdf = original(sid, doc, page)
+    if not is_pdf:
+        return []
+    marks = []
+    with pdfplumber.open(path, pages=[page]) as file:
+        sheet = file.pages[0]
+        if len(sheet.chars) > 30000:
+            return []
+        textmap = sheet.get_textmap(layout=True)
+        left, top, right, bottom = _viewport(sheet)
+        width, height = right-left, bottom-top
+        x0, y0, x1, y1 = BOX[region]
+        for anchor in anchors:
+            try:
+                match = _literal(anchor, textmap.as_string)
+            except ValueError:
+                continue
+            if not match:
+                continue
+            boxes = []
+            for word in re.finditer(r"\S+", match.group()):
+                glyphs = [glyph for _, glyph in textmap.tuples[match.start()+word.start():match.start()+word.end()] if glyph]
+                if not glyphs:
+                    continue
+                box = [(min(g["x0"] for g in glyphs)-left)/width,
+                       (min(g["top"] for g in glyphs)-top)/height,
+                       (max(g["x1"] for g in glyphs)-left)/width,
+                       (max(g["bottom"] for g in glyphs)-top)/height]
+                if not (x0 <= box[0] < box[2] <= x1 and y0 <= box[1] < box[3] <= y1):
+                    boxes = []
+                    break
+                boxes.append([round(v, 5) for v in box])
+            if boxes:
+                marks.append({"text": " ".join(match.group().split()), "boxes": boxes})
+    return marks
+
+
 def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_excerpt=False, quote_spans=()):
     x0, y0, x1, y1 = BOX[region]
     words = [w for w in page_words(sid, doc, page) if x0 <= (w[1]+w[3])/2 <= x1 and y0 <= (w[2]+w[4])/2 <= y1]
@@ -233,6 +275,7 @@ def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_ex
                        "boxes": [[round(v, 5) for v in w[1:]] for w in boxes]})
     mode = "quotes"
     aligned = None
+    unmarked_layout = []
     for a in anchors:
         needle = tokenize(a)
         ids = match(needle)
@@ -266,6 +309,7 @@ def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_ex
                             ids = candidate
                     if ids:
                         mode = "graph_excerpt"
+        found_original = False
         if not ids and exact_only and quote_spans and region == "full":
             from .index_marks import quote_locations
             if aligned is None:
@@ -273,6 +317,7 @@ def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_ex
             runs, partial = aligned.get(a, ([], False))
             for run in runs:
                 add(run)
+            found_original = bool(runs)
             if partial:
                 mode = "quote_excerpt"
         if not ids and not exact_only:
@@ -288,6 +333,13 @@ def locate(sid, doc, page, anchors, fallback, region, exact_only=False, graph_ex
                     mode = "cells"
                     break
         add(ids)
+        if exact_only and not graph_excerpt and not ids and not found_original and "\n" in a.strip():
+            unmarked_layout.append(a)
+    if unmarked_layout:
+        try:
+            groups.extend(_layout_marks(sid, doc, page, unmarked_layout, region))
+        except (FileNotFoundError, IndexError):
+            pass
     if not groups and fallback and not exact_only:
         mode = "matches"
         # Exact contiguous phrases in historical answers, longest first. Require
