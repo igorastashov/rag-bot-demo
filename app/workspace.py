@@ -38,6 +38,10 @@ def initialize():
                 seq INTEGER PRIMARY KEY, session TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS turns_session ON turns(session, seq);
+            CREATE TABLE IF NOT EXISTS answer_requests (
+                session TEXT NOT NULL, id TEXT NOT NULL, turn INTEGER, error TEXT,
+                PRIMARY KEY(session, id)
+            );
             CREATE TABLE IF NOT EXISTS continuations (
                 session TEXT PRIMARY KEY, token TEXT NOT NULL, turn INTEGER NOT NULL,
                 original_turn INTEGER NOT NULL, document_ids TEXT NOT NULL, snapshot TEXT NOT NULL
@@ -49,6 +53,8 @@ def initialize():
                 detail TEXT NOT NULL DEFAULT '', UNIQUE(session, kind, signature)
             );
         """)
+        db.execute("UPDATE answer_requests SET error=? WHERE turn IS NULL AND error IS NULL",
+                   ("Сервис перезапустился во время ответа. Задайте вопрос ещё раз.",))
     # Keep the WAL open between requests and avoid a checkpoint on each last close.
     anchor = sqlite3.connect(root / "state.sqlite3")
     anchor.execute("SELECT id FROM sessions LIMIT 1").fetchone()
@@ -145,7 +151,39 @@ def continuation(sid, token):
                 "document_ids": json.loads(row["document_ids"]), "snapshot": json.loads(row["snapshot"])}
 
 
-def save_turn(sid, question, answer, *, snapshot=None, document_ids=(), resumed_from=None):
+def answer_request(sid, request_id):
+    with database() as db:
+        row = db.execute("""
+            SELECT r.error, t.answer, c.token FROM answer_requests r
+            LEFT JOIN turns t ON t.seq=r.turn AND t.session=r.session
+            LEFT JOIN continuations c ON c.turn=r.turn AND c.session=r.session
+            WHERE r.session=? AND r.id=?
+        """, (sid, request_id)).fetchone()
+    if row is None:
+        return None
+    if row["error"]:
+        return {"error": row["error"]}
+    if row["answer"] is None:
+        return {"pending": True}
+    answer = json.loads(row["answer"])
+    if row["token"]:
+        answer["continuation_id"] = row["token"]
+    return {"answer": answer}
+
+
+def start_answer_request(sid, request_id):
+    with database(write=True) as db:
+        return bool(db.execute("INSERT OR IGNORE INTO answer_requests(session,id) VALUES (?,?)",
+                               (sid, request_id)).rowcount)
+
+
+def fail_answer_request(sid, request_id, error):
+    with database(write=True) as db:
+        db.execute("UPDATE answer_requests SET error=? WHERE session=? AND id=? AND turn IS NULL",
+                   (error, sid, request_id))
+
+
+def save_turn(sid, question, answer, *, snapshot=None, document_ids=(), resumed_from=None, request_id=None):
     public = dict(answer)
     public.pop("continuation_id", None)
     token = token_urlsafe(24) if snapshot is not None else None
@@ -160,6 +198,8 @@ def save_turn(sid, question, answer, *, snapshot=None, document_ids=(), resumed_
             original_turn = row["original_turn"]
         seq = db.execute("INSERT INTO turns(session,question,answer) VALUES (?,?,?)",
                          (sid, question, json.dumps(public, ensure_ascii=False))).lastrowid
+        if request_id:
+            db.execute("UPDATE answer_requests SET turn=? WHERE session=? AND id=?", (seq, sid, request_id))
         db.execute("DELETE FROM continuations WHERE session=?", (sid,))
         if token:
             db.execute("INSERT INTO continuations VALUES (?,?,?,?,?,?)",

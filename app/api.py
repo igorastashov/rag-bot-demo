@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict
 from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
-from queue import Queue
+from queue import Empty, Queue
 import json
 import re
 import logging
@@ -78,6 +78,7 @@ class Question(BaseModel):
     question: str = Field(min_length=1, max_length=32_000)
     document_id: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     continuation_id: str | None = Field(default=None, pattern="^[A-Za-z0-9_-]{32}$")
+    request_id: UUID | None = None
 
 
 def confirms_continuation(text):
@@ -266,11 +267,30 @@ def document_text(document_id: str, sid: str = Depends(owned_session)):
         raise HTTPException(404, "Документ не найден.")
 
 
+@app.get("/api/sessions/{session_id}/messages/{request_id}")
+def answer_status(request_id: UUID, sid: str = Depends(owned_session)):
+    state = workspace.answer_request(sid, str(request_id))
+    if state is None:
+        raise HTTPException(404, "Запрос не найден.")
+    return state
+
+
 @app.post("/api/sessions/{session_id}/messages", status_code=201)
 def send_message(body: Question, sid: str = Depends(owned_session), stream: bool = False):
     question = body.question.strip()
     if not question:
         raise HTTPException(422, "Напишите вопрос.")
+    request_id = str(body.request_id) if stream and body.request_id else None
+    stream_headers = {"X-Accel-Buffering": "no"}
+
+    def reconnect():
+        state = workspace.answer_request(sid, request_id)
+        state["accepted"] = True
+        return StreamingResponse(iter([json.dumps(state, ensure_ascii=False) + "\n"]),
+                                 media_type="application/x-ndjson", headers=stream_headers)
+
+    if request_id and workspace.answer_request(sid, request_id):
+        return reconnect()
     if body.continuation_id and not confirms_continuation(question):
         raise HTTPException(422, "Подтвердите продолжение работы.")
     token = body.continuation_id
@@ -298,30 +318,44 @@ def send_message(body: Question, sid: str = Depends(owned_session), stream: bool
                 sid, task.get("question", question), [ChatMessage(**item) for item in history],
                 document_ids=doc_ids, emit=emit, resume=task.get("snapshot"))
             return workspace.save_turn(sid, question, asdict(message), snapshot=snapshot,
-                                       document_ids=doc_ids, resumed_from=token)
+                                       document_ids=doc_ids, resumed_from=token, request_id=request_id)
 
     if stream:
+        if request_id and not workspace.start_answer_request(sid, request_id):
+            return reconnect()
         events = Queue()
+
+        def report_error(message, *, refresh=False):
+            if request_id:
+                workspace.fail_answer_request(sid, request_id, message)
+            events.put({"error": message, "refresh": refresh})
 
         def generate():
             try:
                 result = answer(lambda step: events.put({"step": step}))
                 events.put({"answer": result})
             except workspace.TurnConflict as exc:
-                events.put({"error": str(exc), "refresh": True})
+                report_error(str(exc), refresh=True)
             except Exception:
                 logger.exception("Streaming question failed")
-                events.put({"error": "Не удалось завершить запрос. Попробуйте ещё раз."})
+                report_error("Не удалось завершить запрос. Попробуйте ещё раз.")
             finally:
                 events.put(None)
 
         def lines():
             yield '{"accepted":true}\n'
-            for event in iter(events.get, None):
+            while True:
+                try:
+                    event = events.get(timeout=8)
+                except Empty:
+                    yield '{"heartbeat":true}\n'
+                    continue
+                if event is None:
+                    break
                 yield json.dumps(event, ensure_ascii=False) + "\n"
 
         answer_workers.submit(generate)
-        return StreamingResponse(lines(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
+        return StreamingResponse(lines(), media_type="application/x-ndjson", headers=stream_headers)
     try:
         return answer()
     except workspace.TurnConflict as exc:

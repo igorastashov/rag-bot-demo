@@ -119,42 +119,83 @@ function Root() {
     <button className="quiet" onClick={start}>Повторить</button>}</main>;
 }
 
-async function streamAnswer(path, question, documentId, continuationId, step) {
-  const response = await fetch('/api' + path + '/messages?stream=true', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question, document_id: documentId || null, continuation_id: continuationId }),
-  });
-  if (!response.ok) {
-    const error = new Error((await response.json()).detail || 'Запрос не выполнен.');
-    error.refresh = response.status === 409;
-    throw error;
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let answer;
+function answerError(message, refresh) {
+  return Object.assign(new Error(message), {terminal:true, refresh});
+}
+
+async function streamAnswer(path, turn, step) {
+  const controller = new AbortController();
+  let timer;
+  let reader;
+  const resetTimeout = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), 30000);
+  };
+  resetTimeout();
   try {
+    const response = await fetch('/api' + path + '/messages?stream=true', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(turn), signal:controller.signal,
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      if (response.status >= 500 || response.status === 408) return;
+      throw answerError(body?.detail || 'Запрос не выполнен.', response.status === 409);
+    }
+    reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
     while (true) {
       const { value, done } = await reader.read();
+      resetTimeout();
       buffer += decoder.decode(value, { stream: !done });
       const lines = buffer.split('\n');
       buffer = lines.pop();
       for (const line of lines) {
         if (!line.trim()) continue;
         const event = JSON.parse(line);
-        if (event.error) {
-          const error = new Error(event.error);
-          error.refresh = event.refresh;
-          throw error;
-        }
+        if (event.error) throw answerError(event.error, event.refresh);
         if (event.step) step(event.step);
-        if (event.answer) answer = event.answer;
+        if (event.answer) return event.answer;
       }
       if (done) break;
     }
-  } finally { reader.releaseLock(); }
-  if (!answer) throw new Error('Соединение прервалось. Обновите страницу, чтобы проверить ответ.');
-  return answer;
+  } finally {
+    clearTimeout(timer);
+    if (reader) {
+      void reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  }
+}
+
+async function waitForAnswer(path, turn, step, onReconnect, recovering) {
+  let send = !recovering;
+  while (true) {
+    if (send) {
+      try {
+        const answer = await streamAnswer(path, turn, step);
+        if (answer) return {answer};
+      } catch (error) {
+        if (error.terminal) throw error;
+      }
+    }
+    onReconnect();
+    send = false;
+    try {
+      const state = await request(path + '/messages/' + turn.request_id, {signal:AbortSignal.timeout(10000)});
+      if (state.error) throw answerError(state.error, true);
+      if (state.answer) {
+        const history = recovering ? await request(path, {signal:AbortSignal.timeout(10000)}) : null;
+        return {answer:state.answer, messages:history?.messages};
+      }
+    } catch (error) {
+      if (error.terminal || [401,403,422].includes(error.status)) throw error;
+      // The connection may have dropped before the server accepted the POST.
+      send = error.status === 404;
+    }
+    await new Promise(resolve => setTimeout(resolve, 1500));
+  }
 }
 
 function App({ initial, newChat }) {
@@ -197,6 +238,7 @@ function App({ initial, newChat }) {
     setReader({source:{...chosen,view:'answer'}, context:confirmed, answerText});
   }
   const [pendingQuestion, setPendingQuestion] = useState('');
+  const [recovering, setRecovering] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [fileError, setFileError] = useState('');
@@ -284,25 +326,44 @@ function App({ initial, newChat }) {
     void addDocuments(Array.from(files, file => ({ file, name: file.name })));
   }
 
-  async function sendQuestion(text, continuationId = null, fromButton = false) {
+  const pendingKey = sessionKey + ':answer:' + session;
+
+  useEffect(() => {
+    let turn;
+    try { turn = JSON.parse(sessionStorage.getItem(pendingKey)); } catch {}
+    if (turn?.request_id && turn.question) void sendQuestion(turn.question, turn.continuation_id, true, turn);
+  }, [pendingKey]);
+
+  async function sendQuestion(text, continuationId = null, fromButton = false, previous = null) {
     if (chatLock.current || resetting || !text) return;
     chatLock.current = true;
+    const turn = previous || {
+      question:text, document_id:docId || null, continuation_id:continuationId,
+      request_id:Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2,'0')).join(''),
+    };
+    try { sessionStorage.setItem(pendingKey, JSON.stringify(turn)); } catch {}
     setChatError('');
     if (!fromButton) setQuestion('');
     setSteps([]);
     setPendingQuestion(text);
     try {
-      const answer = await streamAnswer(path, text, docId, continuationId, step => setSteps(current => {
+      const result = await waitForAnswer(path, turn, step => setSteps(current => {
         return current.some(item => item.id === step.id) ? current.map(item => item.id === step.id ? step : item) : [...current, step];
-      }));
-      setMessages(current => [...current, { role: 'user', content: text }, answer]);
+      }), () => setRecovering(true), Boolean(previous));
+      if (result.messages) {
+        setMessages(result.messages);
+      } else {
+        setMessages(current => [...current, { role: 'user', content: text }, result.answer]);
+      }
     } catch (error) {
       setChatError(error.message);
-      if (!fromButton) setQuestion(text);
+      if (!fromButton || (previous && !continuationId)) setQuestion(text);
       if (error.refresh || continuationId) {
         try { setMessages((await request(path)).messages); } catch { /* The chat can be reopened after reconnecting. */ }
       }
     } finally {
+      try { sessionStorage.removeItem(pendingKey); } catch {}
+      setRecovering(false);
       setPendingQuestion('');
       chatLock.current = false;
       if (document.activeElement === document.body) chatField.current?.focus({preventScroll:true});
@@ -467,6 +528,7 @@ function App({ initial, newChat }) {
               </>
             )}
           </div>
+          {recovering && <p className="chat-error" role="status">Восстанавливаем связь с ответом…</p>}
           {chatError && <p className="chat-error error" role="alert">{chatError}</p>}
           <div className="ask-area">
           {documents.length > 1 && <select className="scope" aria-label="Где искать" value={docId} onChange={e => setDocId(e.target.value)}>
