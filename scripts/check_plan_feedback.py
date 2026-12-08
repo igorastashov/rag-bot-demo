@@ -21,8 +21,6 @@ def check():
     decisions = [
         ("initial", "initial", "", "search", {"query": "оборот ноября"}),
         ("ok", "continue", "Строка ноября найдена.", "finish", {"answer":"Оборот 90 рублей [1]."}),
-        ("feedback", "replace", "Проверка обнаружила значение из октября.", "search", {"query": "ноябрь оборот 60"}),
-        ("ok", "shorten", "Цитата указывает 60 рублей.", "finish", {"answer":"Оборот 60 рублей [1]."}),
     ]
     corrections = iter(["В строке ноября 60 рублей, а 90 относится к октябрю.", None])
     sequence = iter(decisions)
@@ -30,11 +28,14 @@ def check():
     def route(messages, schema, **kwargs):
         if schema is Verdict:
             return Verdict(correction=next(corrections))
-        verdict, change, finding, tool, args = next(sequence)
-        payload = json.loads(messages[-1]["content"])
-        if change == "replace":
+        if schema is Finish:
+            payload = json.loads(messages[-1]["content"])
             assert payload["результаты инструментов"][-1]["error"].startswith("В строке ноября 60")
             assert payload["предыдущий план"][0]["tool"] == "finish"
+            assert payload["дословные цитаты предыдущей проверки"][0]["quote"] == "Ноябрь 60 рублей"
+            return Finish(answer="Оборот 60 рублей [1].", facts=[], confidence="high",
+                          citations=[{"doc_id":"D1", "source":1, "quote":"Ноябрь 60 рублей"}])
+        verdict, change, finding, tool, args = next(sequence)
         if tool == "finish":
             args.update(facts=[], confidence="high", citations=[{"doc_id":"D1","source":1,"quote":"Ноябрь 60 рублей"}])
         return schema.model_validate({"goal":"Найти оборот за ноябрь", "review":verdict,
@@ -42,13 +43,14 @@ def check():
             "function":{"tool_name_discriminator":tool,**args}})
 
     hit = ({"document_id":"test", "name":doc.name,"page":None,"chunk_index":0},"Октябрь 90 рублей. Ноябрь 60 рублей.")
-    with patch.object(document_agent, "structured", route), patch.object(document_agent, "retrieve", return_value=[hit]):
+    with patch.object(document_agent, "structured", route), patch.object(document_agent, "retrieve", return_value=[hit]) as search:
         answer, sources = document_agent.run("test",question,[doc],[],trace,5)
+    search.assert_called_once()
     assert answer == "Оборот 60 рублей [1]." and len(sources) == 1
     assert trace.steps["tool-2"]["outcome"] == "error"
     assert trace.steps["plan-3"]["change"] == "replace" and trace.steps["plan-3"]["reviews"] == "tool-2"
-    assert trace.steps["tool-4"]["verdict"] == "ok"
-    print("Rejected draft, feedback in next state, revised tool, accepted answer OK")
+    assert trace.steps["tool-3"]["verdict"] == "ok"
+    print("A focused revision uses existing evidence and goes through the same verifier")
 
 
 def check_verification_contract():
