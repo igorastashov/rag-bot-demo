@@ -28,13 +28,11 @@ def check():
     def route(messages, schema, **kwargs):
         if schema is Verdict:
             return Verdict(correction=next(corrections))
-        if schema is Finish:
+        if schema is document_agent.LookupDraft:
             payload = json.loads(messages[-1]["content"])
-            assert payload["результаты инструментов"][-1]["error"].startswith("В строке ноября 60")
-            assert payload["предыдущий план"][0]["tool"] == "finish"
-            assert payload["дословные цитаты предыдущей проверки"][0]["quote"] == "Ноябрь 60 рублей"
-            return Finish(answer="Оборот 60 рублей [1].", facts=[], confidence="high",
-                          citations=[{"doc_id":"D1", "source":1, "quote":"Ноябрь 60 рублей"}])
+            assert payload["замечание к прошлому ответу"].startswith("В строке ноября 60")
+            assert payload["строки источников"]["1/text"].endswith("2. Ноябрь 60 рублей.")
+            return schema(answer="Оборот 60 рублей.", passages=[dict(source=1, field="text", first=2, last=2)])
         verdict, change, finding, tool, args = next(sequence)
         if tool == "finish":
             args.update(facts=[], confidence="high", citations=[{"doc_id":"D1","source":1,"quote":"Ноябрь 60 рублей"}])
@@ -42,13 +40,13 @@ def check():
             "finding":finding,"change":change,"remaining":[{"task":"Проверить ведомость","tool":tool}],
             "function":{"tool_name_discriminator":tool,**args}})
 
-    hit = ({"document_id":"test", "name":doc.name,"page":None,"chunk_index":0},"Октябрь 90 рублей. Ноябрь 60 рублей.")
+    hit = ({"document_id":"test", "name":doc.name,"page":None,"chunk_index":0},"Октябрь 90 рублей.\nНоябрь 60 рублей.")
     with patch.object(document_agent, "structured", route), patch.object(document_agent, "retrieve", return_value=[hit]) as search:
         answer, sources = document_agent.run("test",question,[doc],[],trace,5)
     search.assert_called_once()
-    assert answer == "Оборот 60 рублей [1]." and len(sources) == 1
+    assert answer == "Оборот 60 рублей. [1]" and len(sources) == 1
     assert trace.steps["tool-2"]["outcome"] == "error"
-    assert trace.steps["plan-3"]["change"] == "replace" and trace.steps["plan-3"]["reviews"] == "tool-2"
+    assert trace.steps["plan-3"]["change"] == "shorten" and trace.steps["plan-3"]["reviews"] == "tool-2"
     assert trace.steps["tool-3"]["verdict"] == "ok"
     print("A focused revision uses existing evidence and goes through the same verifier")
 
@@ -119,6 +117,8 @@ def check_plan_scope(compact=False, scoped=False):
 
     doc = SimpleNamespace(id="site", name="Объекты.pdf", pages=7)
     body = "Таблица. Павильон «Лира». Места в зале: 42."
+    if scoped:
+        body = body.replace(". Места", ".\nМеста")
     goal = "Назвать вместимость зала"
     trace = Trace(lambda _: None)
     def route(messages,schema,**kwargs):
@@ -128,6 +128,10 @@ def check_plan_scope(compact=False, scoped=False):
             if compact:
                 assert payload["ответ"] == "42 места [1]"
             return Verdict(correction=None)
+        if schema is document_agent.LookupDraft:
+            assert scoped and payload["страницы источников"] == {"1": 3}
+            assert payload["строки источников"]["1/layout"].splitlines()[1] == "2. Места в зале: 42."
+            return schema(answer="42 места.", passages=[dict(source=1,field="layout",first=2,last=2)])
         if not payload["результаты инструментов"]:
             assert body not in str(messages)
             assert payload["документы"] == {"D1":{"файл":doc.name,"страниц":7}}
@@ -156,7 +160,8 @@ def check_plan_scope(compact=False, scoped=False):
         if scoped:
             assert search.call_args.args[1:4] == ("число мест павильона", [], {doc.id:doc.name})
             assert search.call_args.kwargs["expansion"]["queries"] == ["вместимость зала"]
-    assert answer == ("42 места [1]" if compact else "42 места [1].") and trace.steps["tool-2"]["checked_sources"] == [1]
+    assert answer == ("42 места. [1]" if scoped else "42 места [1]" if compact else "42 места [1].")
+    assert trace.steps["tool-2"]["checked_sources"] == [1]
     assert trace.steps["plan-1"]["documents"] == [{"файл":doc.name,"страниц":7}]
     assert "tool_catalog" not in trace.steps["plan-2"]
     print("Planner scope has only catalog and supported tools; unambiguous labeled row verified without extra page read")
