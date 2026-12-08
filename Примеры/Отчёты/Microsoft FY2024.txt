@@ -1,0 +1,5 @@
+Microsoft FY2024. Income Statements (USD millions)
+Metric | FY2024 | FY2023 | FY2022
+Total revenue | 245,122 | 211,915 | 198,270
+Net income | 88,136 | 72,361 | 72,738
+Diluted earnings per share (USD) | 11.80 | 9.68 | 9.65

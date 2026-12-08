@@ -5,6 +5,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 
+ANALYSIS_CODE_CHARS = 4096
+
+
 # Load environment variables from a .env file if present.
 load_dotenv()
 

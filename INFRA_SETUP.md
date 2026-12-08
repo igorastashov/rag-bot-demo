@@ -1,6 +1,6 @@
 ## Инфраструктура для запуска RAG + GraphRAG сервиса
 
-Этот документ описывает, **какие сервисы должны быть подняты на машине с двумя GPU** (Linux‑сервер) и **как проверить их работу** до запуска фронтенда/бэкенда (`streamlit` + наше приложение).
+Этот документ описывает инфраструктуру для модели, эмбеддера и графа. Инструкция по запуску React и FastAPI находится в `RUN_GUIDE.md`.
 
 Рекомендуется выполнять все проверки в отдельном виртуальном окружении Python (`venv` или conda).
 
@@ -25,7 +25,7 @@ docker ps
 ### 1.2.1 Проверка LLM из cmd
 
 ```bash
-curl http://192.168.52.119:8000/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\": \"qwen-4b-instruct\", \"messages\": [{\"role\": \"user\", \"content\": \"What is the capital of France?\"}]}"
+curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d "{\"model\": \"qwen-4b-instruct\", \"messages\": [{\"role\": \"user\", \"content\": \"What is the capital of France?\"}]}"
 ```
 
 ### 1.2.2 Проверка LLM из Python
@@ -42,7 +42,7 @@ from openai import OpenAI
 
 # Так как мы на той же машине, где Docker, можно использовать localhost или IP
 client = OpenAI(
-    base_url="http://192.168.52.119:8000/v1",
+    base_url="http://localhost:8000/v1",
     api_key="dummy"
 )
 
@@ -205,7 +205,7 @@ CUDA_VISIBLE_DEVICES=1 python check_chroma.py
 ```bash
 docker run -d --name neo4j \
   -p 7474:7474 -p 7687:7687 \
-  -e NEO4J_AUTH=neo4j/test1234 \
+  -e NEO4J_AUTH=neo4j/${NEO4J_PASSWORD} \
   -e NEO4J_PLUGINS='["apoc"]' \
   neo4j:latest
 ```
@@ -218,8 +218,8 @@ docker ps
 
 ### 4.2. Проверка через браузер
 
-1. Открыть в браузере: `http://192.168.52.119:7474` (IP сервера).
-2. Логин: `neo4j`, пароль: `test1234`.
+1. Открыть в браузере: `http://localhost:7474` (IP сервера).
+2. Логин: `neo4j`, пароль из `NEO4J_PASSWORD`.
 3. Выполнить простой запрос:
 
 ```cypher
@@ -234,8 +234,9 @@ RETURN 1;
 cat <<EOF > check_neo4j.py
 from neo4j import GraphDatabase
 
-uri = "bolt://192.168.52.119:7687"
-driver = GraphDatabase.driver(uri, auth=("neo4j", "test1234"))
+uri = "bolt://localhost:7687"
+import os
+driver = GraphDatabase.driver(uri, auth=("neo4j", os.environ["NEO4J_PASSWORD"]))
 
 with driver.session() as session:
     res = session.run("RETURN 1 AS n").single()
@@ -252,7 +253,7 @@ python check_neo4j.py
 
 ## 5. Проверка перед запуском фронтенда/бэкенда
 
-Перед тем как запускать наше Streamlit‑приложение:
+Перед запуском Drop RAG проверьте следующее.
 
 1. **LLM (vLLM + Qwen)**:
    - контейнер `qwen-vllm` запущен;

@@ -1,0 +1,23 @@
+{
+  "name": "drop-rag-ui",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "katex": "^0.19.1",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-markdown": "^10.1.0",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "vis-network": "9.1.13"
+  },
+  "devDependencies": {
+    "vite": "^7.2.0"
+  }
+}

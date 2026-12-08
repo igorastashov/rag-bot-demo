@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from .config import get_settings
 from .session_manager import get_session
 from .pdf_ingestion import _extract_text_from_pdf_bytes  # type: ignore
 from .graph_store import _build_pyvis_html, _session_history_to_text  # type: ignore
+from .graph_workers import inference
 from .embedder import encode_texts
 from .llm_client import chat as app_llm_chat
 
@@ -139,12 +141,17 @@ async def _llm_model_func(
         messages.extend(history_messages)
     messages.append({"role": "user", "content": prompt})
 
-    return await asyncio.to_thread(app_llm_chat, messages)
+    disable_thinking = os.getenv("GRAPH_DISABLE_THINKING", "").lower() in {"1", "true"}
+    return await asyncio.wrap_future(inference.submit(
+        app_llm_chat, messages, enable_thinking=False if disable_thinking else None,
+    ))
 
 
 async def _build_lightrag_graph_for_session_async(
     session_id: str,
-) -> Tuple[str, Optional[str]]:
+    documents: Iterable[tuple[str, str, str]] = (),
+    history=None, progress=None, export=None,
+):
     """
     Асинхронное построение графа знаний через LightRAG для указанной сессии.
 
@@ -159,11 +166,11 @@ async def _build_lightrag_graph_for_session_async(
 
     session_state = get_session(session_id)
     pdf_paths = [Path(p) for p in session_state.attached_pdfs if Path(p).is_file()]
-    history_text = _session_history_to_text(session_id).strip()
+    history_text = _session_history_to_text(session_id).strip() if history is None else history
 
-    if not pdf_paths and not history_text:
+    if not pdf_paths and not history_text and not documents:
         return (
-            "Недостаточно данных для построения графа: нет ни диалога, ни загруженных PDF.",
+            "Добавьте документ или сообщение, чтобы построить граф.",
             None,
         )
 
@@ -176,7 +183,7 @@ async def _build_lightrag_graph_for_session_async(
     logger.info("Using LightRAG working_dir=%s", working_dir)
 
     # Workspace привязываем к session_id, чтобы логически изолировать данные
-    workspace = f"session_{session_id}"
+    workspace = f"session_{session_id}" + ("_docs" if history == "" else "")
     logger.info("Using LightRAG workspace=%s", workspace)
 
     embedding_dim = _detect_embedding_dim()
@@ -188,6 +195,9 @@ async def _build_lightrag_graph_for_session_async(
         graph_storage="Neo4JStorage",
         llm_model_func=_llm_model_func,
         llm_model_name=_settings.llm_model_name,
+        embedding_func_max_async=1,
+        embedding_batch_num=2,
+        default_embedding_timeout=180,
         embedding_func=EmbeddingFunc(
             embedding_dim=embedding_dim,
             func=_embedding_func,
@@ -196,7 +206,39 @@ async def _build_lightrag_graph_for_session_async(
 
     await rag.initialize_storages()
 
+    async def insert_document(doc_id, name, text):
+        await rag.ainsert([text], ids=[doc_id], file_paths=[name])
+        state = await rag.doc_status.get_by_id(doc_id)
+        if not state or state.get("status") != "processed":
+            raise RuntimeError("Не удалось извлечь связи из документа.")
+
     try:
+        documents = list(documents)
+        for index, (document_id, name, full_text) in enumerate(documents):
+            if progress:
+                progress("entities", index, len(documents))
+            task = asyncio.create_task(insert_document(document_id, name, full_text))
+            try:
+                while progress and not task.done():
+                    done, _ = await asyncio.wait({task}, timeout=4)
+                    if done:
+                        break
+                    try:
+                        graph_part = await rag.chunk_entity_relation_graph.get_knowledge_graph("*", max_nodes=18)
+                        labels = {n.id: n.labels[0] for n in graph_part.nodes if n.labels}
+                        if labels:
+                            links = [[labels[e.source], labels[e.target]] for e in graph_part.edges
+                                     if e.source in labels and e.target in labels]
+                            detail = json.dumps({"nodes": list(labels.values()), "edges": links[:24]}, ensure_ascii=False)
+                            progress("entities", index, len(documents), detail)
+                    except Exception:
+                        logger.debug("Live graph preview unavailable", exc_info=True)
+                await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
         # 1) Вставляем все PDF в LightRAG (полный текст, без повторного чанкинга Chroma)
         for pdf_path in pdf_paths:
             logger.info("Reading PDF for LightRAG: %s", pdf_path)
@@ -217,11 +259,7 @@ async def _build_lightrag_graph_for_session_async(
                 len(full_text),
             )
 
-            await rag.ainsert(
-                [full_text],
-                ids=[pdf_path.name],
-                file_paths=[str(pdf_path)],
-            )
+            await insert_document(pdf_path.name, str(pdf_path), full_text)
 
         # 2) Добавляем историю диалога как отдельный документ (если есть сообщения)
         if history_text:
@@ -243,13 +281,11 @@ async def _build_lightrag_graph_for_session_async(
                     e,
                 )
 
-            await rag.ainsert(
-                [history_text],
-                ids=[chat_doc_id],
-                file_paths=[f"chat://{session_id}"],
-            )
+            await insert_document(chat_doc_id, f"chat://{session_id}", history_text)
 
         # 3) Собираем узлы и рёбра из графа LightRAG (оптимизированно)
+        if progress:
+            progress("layout", 0, 0)
         graph = rag.chunk_entity_relation_graph
 
         # Получаем все рёбра одним запросом к Neo4j (вместо O(N²) итераций)
@@ -260,101 +296,35 @@ async def _build_lightrag_graph_for_session_async(
         all_entities = await graph.get_all_labels()
         logger.info("LightRAG graph total entities: %d", len(all_entities))
 
-        # Лимиты из конфига для визуализации
-        max_nodes = _settings.lightrag_graph_max_nodes
-        max_edges = _settings.lightrag_graph_max_edges
-
-        # Если узлов слишком много — берём только самые связанные
-        if len(all_entities) > max_nodes:
-            # Считаем степень каждого узла (количество связей)
-            node_degree: dict[str, int] = {}
-            for edge_data in all_edges_data:
-                src = edge_data.get("source")
-                tgt = edge_data.get("target")
-                if src:
-                    node_degree[src] = node_degree.get(src, 0) + 1
-                if tgt:
-                    node_degree[tgt] = node_degree.get(tgt, 0) + 1
-
-            # Сортируем по степени (убывание) и берём топ-N
-            sorted_entities = sorted(
-                all_entities,
-                key=lambda e: node_degree.get(e, 0),
-                reverse=True,
-            )
-            selected_entities = set(sorted_entities[:max_nodes])
-            logger.info(
-                "Limiting graph to top %d nodes (by degree) out of %d",
-                max_nodes,
-                len(all_entities),
-            )
-        else:
-            selected_entities = set(all_entities)
-
-        # Собираем узлы
-        nodes: List[dict] = []
-        for entity_name in selected_entities:
-            node_data = await graph.get_node(entity_name) or {}
-            label = node_data.get("description") or entity_name
-            nodes.append({"id": entity_name, "label": label})
-
-        # Собираем рёбра (только между выбранными узлами)
-        edges: List[dict] = []
-        for edge_data in all_edges_data:
-            src = edge_data.get("source")
-            tgt = edge_data.get("target")
-            if not src or not tgt:
+        # Neo4j's undirected scan can return the same relation in both orientations.
+        from lightrag.utils import make_relation_chunk_key
+        edges = {}
+        for item in all_edges_data:
+            a, b = item.get("source"), item.get("target")
+            if not a or not b:
                 continue
-            # Пропускаем рёбра, если узлы не в выборке
-            if src not in selected_entities or tgt not in selected_entities:
-                continue
-            rel_type = edge_data.get("description") or edge_data.get("keywords") or ""
-            edges.append({
-                "source": src,
-                "target": tgt,
-                "type": rel_type,
-            })
-            # Лимит на количество рёбер
-            if len(edges) >= max_edges:
-                logger.info(
-                    "Limiting graph to %d edges out of %d",
-                    max_edges,
-                    len(all_edges_data),
-                )
-                break
-
-        logger.info(
-            "LightRAG graph for visualization: %d node(s), %d edge(s)",
-            len(nodes),
-            len(edges),
-        )
-
+            key = make_relation_chunk_key(*sorted((a,b)))
+            if key not in edges:
+                edges[key] = {"source":a, "target":b, "type":item.get("description") or item.get("keywords",""),
+                              "keywords":item.get("keywords",""),
+                              "chunks":[k for k in (item.get("source_id") or "").split("<SEP>") if k]}
+        nodes = [{"id":name, "label":name} for name in sorted(set(all_entities))]
         if not nodes:
-            return (
-                "LightRAG не смог выделить сущности из данных текущей сессии "
-                "(граф пустой). Проверьте содержимое диалога и документов.",
-                None,
-            )
-
-        # 3) Генерируем HTML через уже существующий pyvis‑билдер
-        graph_html = _build_pyvis_html(nodes, edges)
-
-        # Формируем summary с информацией о лимитах
-        total_entities = len(all_entities)
-        total_edges = len(all_edges_data)
-        if len(nodes) < total_entities or len(edges) < total_edges:
-            summary = (
-                f"Граф знаний построен.\n"
-                f"Всего сущностей: {total_entities}, связей: {total_edges}.\n"
-                f"Отображено: {len(nodes)} сущностей, {len(edges)} связей "
-                f"(лимит: {max_nodes}/{max_edges})."
-            )
-        else:
-            summary = (
-                "Граф знаний построен.\n"
-                f"Сущностей: {len(nodes)}, связей: {len(edges)}."
-            )
-        return summary, graph_html
+            return "В документах не найдены сущности.", None
+        summary = f"Сущностей: {len(nodes)} · Связей: {len(edges)}"
+        if not export:
+            return summary, _build_pyvis_html(nodes, list(edges.values()))
+        # relation_chunks retains provenance beyond the graph storage's short source_id field.
+        if edges and getattr(rag, "relation_chunks", None) is not None:
+            stored = await rag.relation_chunks.get_by_ids(list(edges))
+            for edge, record in zip(edges.values(), stored):
+                if record and record.get("chunk_ids"):
+                    edge["chunks"] = record["chunk_ids"]
+        ids = list(dict.fromkeys(k for edge in edges.values() for k in edge["chunks"]))
+        records = await rag.text_chunks.get_by_ids(ids) if ids else []
+        chunks = {key:record for key,record in zip(ids,records) if record}
+        data = await asyncio.to_thread(export, nodes, list(edges.values()), chunks)
+        return summary, data
 
     finally:
         await rag.finalize_storages()
@@ -362,12 +332,14 @@ async def _build_lightrag_graph_for_session_async(
 
 def build_lightrag_graph_for_session(
     session_id: str,
-) -> Tuple[str, Optional[str]]:
+    documents: Iterable[tuple[str, str, str]] = (),
+    *, history=None, progress=None, export=None,
+):
     """
-    Синхронный фасад для использования в Streamlit UI.
+    Синхронный фасад для построения графа знаний.
 
     Запускает асинхронную логику в отдельном потоке, чтобы избежать
-    конфликтов с уже работающим event loop (например, внутри Streamlit).
+    конфликтов с уже работающим event loop.
 
     Использует глобальную блокировку _build_lock, чтобы предотвратить
     параллельные запуски построения графа (например, при повторном клике).
@@ -386,7 +358,7 @@ def build_lightrag_graph_for_session(
         # Используем глобальный event loop для LightRAG
         # (избегаем ошибки "Lock bound to different event loop")
         result = _run_in_lightrag_loop(
-            _build_lightrag_graph_for_session_async(session_id)
+            _build_lightrag_graph_for_session_async(session_id, documents, history, progress, export)
         )
         return result
     except Exception as e:
@@ -397,7 +369,7 @@ def build_lightrag_graph_for_session(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Неблокирующий API для Streamlit (фоновое построение графа)
+# Неблокирующий API для фонового построения графа
 # ─────────────────────────────────────────────────────────────────────────────
 
 
