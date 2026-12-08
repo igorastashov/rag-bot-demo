@@ -171,6 +171,18 @@ def check_plan_scope(compact=False, scoped=False):
     print("Planner scope has only catalog and supported tools; unambiguous labeled row verified without extra page read")
 
 
+def check_unlisted_condition():
+    check = document_agent._check_unlisted
+    question = "Порог для серии 82 при температуре 4,5 градуса?"
+    good = [{"field":"table", "quote":"82 | 4,25 | 31\n82 | 4,75 | 37"}]
+    assert check("4.5", question, good)
+    assert not check("4.5", question, [{"field":"table", "quote":"82 | 4,5 | 34"}])
+    assert not check("4.5", question, [{"field":"table", "quote":"81 | 4,25 | 82"}])
+    assert not check("4.5", question, [{"field":"text", "quote":good[0]["quote"]}])
+    assert not check("3.5", question, good)
+    assert not check("4.5", question + " Или при 6?", good)
+
+
 def check_new_evidence():
     doc = SimpleNamespace(id="route", name="Карта.pdf", pages=1)
     draft = dict(answer="Переход занимает 8 минут [1].", facts=[], confidence="high", citations=[dict(source=1,doc_id="D1",quote="Время перехода 8 минут")])
@@ -467,6 +479,7 @@ if __name__ == "__main__":
     check_plan_scope()
     check_plan_scope(compact=True)
     check_plan_scope(scoped=True)
+    check_unlisted_condition()
     check_new_evidence()
     check_row_boundaries()
     check_selection_fallback()

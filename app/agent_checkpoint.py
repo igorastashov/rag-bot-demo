@@ -84,6 +84,8 @@ def pause_report(trace, reason, checkpoint, *, resumable=True):
     latest = checkpoint["observations"][-1] if checkpoint["observations"] else {}
     if feedback:
         text.append("Проверка расчёта: "+feedback[-1])
+    elif latest.get("tool") == "finish" and latest.get("error"):
+        text.append("Проверка ответа не подтвердила черновик. Можно открыть найденные источники.")
     elif latest.get("error"):
         text.append("Последний шаг: "+latest["error"][:360])
     tasks = [s["task"] for s in checkpoint["remaining"]]

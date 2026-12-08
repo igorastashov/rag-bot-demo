@@ -9,7 +9,7 @@ from openai import APIConnectionError, APITimeoutError, InternalServerError
 from pydantic import Field, ValidationError, create_model
 from typing import Literal
 
-from .agent_tools import ArithmeticVerdict, Calculate, ChartVerdict, CompareColumns, ComparisonSelection, Finish, MissingOperand, ReadPage, Search, PythonAnalysis, QuestionScope, Verdict, calculate, choice_schema, operand_sources
+from .agent_tools import ArithmeticVerdict, Calculate, ChartVerdict, CompareColumns, ComparisonSelection, Finish, MissingOperand, ReadPage, Search, PythonAnalysis, QuestionScope, Verdict, calculate, choice_schema, numeric, operand_sources
 from .column_comparison import compare
 from .comparison_answer import ComparisonAnswers
 from . import analysis_client, passages
@@ -155,6 +155,8 @@ def _answer_only(user_message, schema, goal, finding, timeout=None):
 
 class LookupDraft(QuoteSelection):
     answer: str = Field(max_length=480, description="One or two short sentences answering only the question. Empty if the supplied lines cannot answer it.")
+    absent_value: str | None = Field(default=None, max_length=25,
+        description="When a number explicitly requested as a condition is absent in the matched table rows, copy just that number from the question. Null in every other case.")
 
 
 LOOKUP_REVIEW = (
@@ -168,13 +170,35 @@ LOOKUP_REVIEW = (
     "Иначе укажи конкретную ошибку и требуемое исправление одной короткой фразой.")
 
 
+def _check_unlisted(value, question, quotes):
+    number = r"[+−-]?\d+(?:[,.]\d+)?"
+    if not value or not re.fullmatch(number, value.strip()) or not re.search(r"[А-Яа-яЁё]", question):
+        return False
+    requested = {numeric(token) for token in re.findall(number, question)}
+    missing = numeric(value.strip())
+    if len(requested) != 2 or missing not in requested or not quotes:
+        return False
+    label, = requested - {missing}
+    matches_label = False
+    for quote in quotes:
+        if quote["field"] not in {"layout", "table"}:
+            return False
+        raw = quote["quote"]
+        if missing in {numeric(token) for token in re.findall(number, raw)}:
+            return False
+        matches_label |= any(numeric(token) == label for token in
+                             re.findall(rf"(?m)^\s*({number})(?=\s|\|)", raw))
+    return matches_label
+
+
 def _grounded_lookup(schema, question, goal, requested_format, sources, ids, correction):
     numbers = list(range(1, len(sources)+1))
     lines, offered = numbered_sources(sources, numbers)
     proposal = structured([{"role":"system", "content":
         "Ответь одним или двумя короткими предложениями на языке вопроса. В таблице используй значение только из строки, которая прямо "
         "совпадает со всеми запрошенными условиями. Если нужного сочетания нет в полном наборе строк этого объекта, "
-        "скажи, что проверенная таблица для него значения не приводит. Укажи границу вывода. Не давай подстановок, "
+        "заполни absent_value числом этого условия из вопроса, чтобы приложение проверило его по исходным строкам. "
+        "Скажи, что проверенная таблица для него значения не приводит. Укажи границу вывода. Не давай подстановок, "
         "размеров для соседних строк или других справочных данных, если их не спросили. В passages укажи номер "
         "источника, поле и диапазоны строк, подтверждающих ответ. Для отсутствующего сочетания выбери весь набор "
         "строк нужного объекта. Не переписывай цитаты или номера ссылок в answer, их подставит приложение. "
@@ -185,12 +209,22 @@ def _grounded_lookup(schema, question, goal, requested_format, sources, ids, cor
         }, ensure_ascii=False)}], LookupDraft, max_tokens=900, timeout=50)
     citations = list(quote_lines(proposal.passages, lines, sources, ids))
     if not proposal.answer.strip() or not citations:
-        return None
+        return None, False
     links = " ".join(f"[{n}]" for n in dict.fromkeys(cite.source for cite in citations))
-    draft = Finish(answer=f"{proposal.answer.strip()} {links}", citations=citations, confidence="medium", facts=[])
-    return schema.model_validate(dict(goal=goal, review="ok", change="shorten", finding="Выбраны строки для проверки ответа.",
+    unlisted = False
+    if proposal.absent_value is not None and not requested_format:
+        try:
+            proof = verify_citations(citations, [c.source for c in citations], sources, ids)
+            unlisted = _check_unlisted(proposal.absent_value, question, proof)
+        except ValueError:
+            pass
+    answer = ("В процитированных строках таблицы значение для указанного сочетания параметров не приведено."
+              if unlisted else proposal.answer.strip())
+    draft = Finish(answer=f"{answer} {links}", citations=citations, confidence="medium", facts=[])
+    plan = schema.model_validate(dict(goal=goal, review="ok", change="shorten", finding="Выбраны строки для проверки ответа.",
         remaining=[dict(task="Проверить ответ по исходным строкам", tool="finish")],
         function=dict(tool_name_discriminator="finish", **draft.model_dump())))
+    return plan, unlisted
 
 
 def _python_step(user_message, schema, goal, show_code, inputs, feedback=""):
@@ -554,6 +588,7 @@ def _run(sid, question, docs, history, trace, k, resume):
             trace.update(planning, python_phase="writing", code=code)
         decision = None
         grounded_lookup = False
+        unlisted_lookup = False
         model_unavailable = False
         model_timeout = False
         try:
@@ -576,7 +611,7 @@ def _run(sid, question, docs, history, trace, k, resume):
                 elif direct_python and PythonAnalysis in available:
                     decision = _python_step(messages[1],schema,goal,show_code,input_register)
                 elif concise_draft:
-                    decision = _grounded_lookup(schema, question, goal, requested_format, sources, ids, last.get("error"))
+                    decision, unlisted_lookup = _grounded_lookup(schema, question, goal, requested_format, sources, ids, last.get("error"))
                     grounded_lookup = decision is not None
                     if not grounded_lookup:
                         decision = structured(messages, schema)
@@ -971,7 +1006,7 @@ def _run(sid, question, docs, history, trace, k, resume):
                         source.pop("текст", None)
                         source.pop("таблица", None)
                     checks.pop("предыдущие замечания к доказательствам", None)
-                verdict = structured([{"role": "system", "content": review_instruction},
+                verdict = Verdict(correction=None) if unlisted_lookup else structured([{"role": "system", "content": review_instruction},
                     {"role": "user", "content": json.dumps(checks, ensure_ascii=False)}], review_type, max_tokens=700,
                     **verification_options)
                 if isinstance(verdict, ChartVerdict) and (not verdict.chart_matches_question or verdict.source_to_recheck is not None):
