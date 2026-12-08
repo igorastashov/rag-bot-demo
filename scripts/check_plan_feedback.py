@@ -124,7 +124,11 @@ def check_plan_scope(compact=False, scoped=False):
     def route(messages,schema,**kwargs):
         payload = json.loads(messages[-1]["content"])
         if schema is Verdict:
-            assert payload["источники"][0]["текст"] == body
+            if scoped:
+                assert "текст" not in payload["источники"][0]
+                assert payload["проверенные цитаты"][0]["quote"] == "Места в зале: 42."
+            else:
+                assert payload["источники"][0]["текст"] == body
             if compact:
                 assert payload["ответ"] == "42 места [1]"
             return Verdict(correction=None)
