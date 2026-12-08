@@ -27,12 +27,19 @@ class SearchTarget(Schema):
     query: str = Field(min_length=1, max_length=400, description="One independent lookup: subject, measure and applicable periods.")
 
 
+class SearchFormulations(Schema):
+    queries: list[str] = Field(max_length=2, description="Alternative phrasings for the same lookup. Keep the exact objects, numbers and conditions.")
+    terms: list[str] = Field(max_length=30, description="Words or exact phrases from the question or the search formulations.")
+
+
 class Search(Schema):
     """Find document passages using semantic and lexical retrieval."""
     tool_name: ClassVar[str] = "search"
     query: str = Field(min_length=1, max_length=700)
     targets: list[SearchTarget] = Field(default_factory=list, max_length=8,
-        description="For a compound task, list independent lookups together. Use a separate target for each document and distinct measure. Leave empty for a simple lookup.")
+        description="Independent lookups or a document scope. Do not repeat a single unscoped query here.")
+    formulations: SearchFormulations | None = Field(default=None,
+        description="Generate for a single lookup, including a single scoped target. Omit for multiple independent targets.")
 
 
 class ReadPage(Schema):

@@ -102,7 +102,7 @@ def check_verification_contract():
     print("Contradictory reviews and explicit corrections never publish the draft; accepted evidence is delivered.")
 
 
-def check_plan_scope(compact=False):
+def check_plan_scope(compact=False, scoped=False):
     supported = ("search", "calculate", "finish")
     initial = choice_schema((Search,), supported)
     decision = dict(goal="Проверить запись", review="initial", change="initial", finding="",
@@ -131,6 +131,9 @@ def check_plan_scope(compact=False):
             assert payload["документы"] == {"D1":{"файл":doc.name,"страниц":7}}
             assert payload["инструменты для планирования"] == ["search","read_page","compare_columns","calculate","finish"]
             args = dict(tool_name_discriminator="search",query="вместимость павильон")
+            if scoped:
+                args.update(targets=[{"document":"D1", "query":"число мест павильона"}],
+                            formulations={"queries":["вместимость зала"], "terms":["места"]})
         else:
             args = dict(tool_name_discriminator="finish",answer="42 места [1].",facts=[],confidence="high",citations=[dict(source=1,doc_id="D1",quote="Места в зале: 42")])
             if compact:
@@ -139,12 +142,18 @@ def check_plan_scope(compact=False):
         return schema.model_validate(dict(goal=goal,review="ok",change="continue",finding="",one_number_requested=compact,
             remaining=[dict(task=goal,tool=args["tool_name_discriminator"])],function=args))
     hit = (dict(document_id=doc.id,name=doc.name,page=3,chunk_index=0),body)
-    with patch.object(document_agent,"structured",route), patch.object(document_agent,"retrieve",return_value=[hit]), \
+    with patch.object(document_agent,"structured",route), patch.object(document_agent,"retrieve",return_value=[hit]) as search, \
          patch.object(document_agent,"outline",return_value=({},{})), patch.object(document_agent,"inspect_page") as inspect, \
+         patch.object(document_agent,"native_layout",return_value=body), \
+         patch.object(document_agent,"summarize_searches") as reread, \
          patch.object(document_agent.analysis_client,"available",return_value=False):
         question = "Сколько мест в зале павильона «Лира» согласно таблице?"
         answer, _ = document_agent.run("test",question + (" Верни только число с единицей." if compact else ""),[doc],[],trace,5)
         inspect.assert_not_called()
+        reread.assert_not_called()
+        if scoped:
+            assert search.call_args.args[1:4] == ("число мест павильона", [], {doc.id:doc.name})
+            assert search.call_args.kwargs["expansion"]["queries"] == ["вместимость зала"]
     assert answer == ("42 места [1]" if compact else "42 места [1].") and trace.steps["tool-2"]["checked_sources"] == [1]
     assert trace.steps["plan-1"]["documents"] == [{"файл":doc.name,"страниц":7}]
     assert "tool_catalog" not in trace.steps["plan-2"]
@@ -446,6 +455,7 @@ if __name__ == "__main__":
     check()
     check_plan_scope()
     check_plan_scope(compact=True)
+    check_plan_scope(scoped=True)
     check_new_evidence()
     check_row_boundaries()
     check_selection_fallback()

@@ -21,7 +21,7 @@ from .citation_repair import repair as repair_quotes
 from .retrieval import retrieve
 from .search_context import expand_pages
 from .lexical import query_terms
-from .research_evidence import locate_review_values, summarize_searches
+from .research_evidence import locate_review_values, numbered_lines, summarize_searches
 from .agent_checkpoint import pause_report, restore_tables, save_tables
 from .llm_client import model_budget
 
@@ -38,8 +38,10 @@ PROMPT = """Отвечай на языке вопроса по выбранны�
 search находит фрагменты. Для исследования собери независимые основания одним вызовом search.targets:
 для каждого документа и каждого недостающего показателя задай свой короткий запрос и алиас документа из каталога.
 Для нескольких величин в одном документе укажи разные цели поиска. Если документ неизвестен, используй all.
+Для одного предмета поиска заполни search.query и search.formulations: дай до двух коротких формулировок и ключевые термины.
 Отметь, какие показатели и периоды уже подтверждены. Ищи только недостающие. Одинаковая страница за другой формулировкой не даёт нового доказательства.
 Проверяй точное название, объект, год, периметр и единицу у каждого числа. Пропущенное значение нельзя подменять соседним.
+Если нужного сочетания нет в таблице, сверь все строки именно для запрошенного объекта и сошлись на них.
 Используй фрагменты, если они прямо подтверждают утверждение со всеми его условиями.
 read_page нужен для изображения, неоднозначного расположения подписей и значений, неполной строки,
 противоречивого OCR или прямой просьбы проверить оригинал. Передай номер страницы PDF и конкретный предмет проверки.
@@ -71,7 +73,8 @@ calculate выполняет одну операцию над двумя вел�
 Для запрошенного графика используй исходные точки ряда в Python. Статистику и значения графика можно вычислить одной программой.
 Если на графике и в итоговом числе разные величины, присвой ряд графика в chart_values и итог в result.
 Для графика передай chart_labels и chart_unit. Единица итогового числа указывается в unit.
-В finish соблюдай запрошенные состав и формат ответа. Если пользователь ограничил форму, оставь
+В finish отвечай по существу запроса. Дополнительные значения для других объектов или условий приводи только по просьбе пользователя.
+Соблюдай запрошенные состав и формат ответа. Если пользователь ограничил форму, оставь
 промежуточные действия в журнале инструментов. Сопровождай выводы ссылками [N] из реестра.
 В citations для каждой ссылки [N] укажи source=N, doc_id из реестра (D1…), quote - дословную строку источника. Для страницы цитируй восстановленные ячейки или текстовый слой/OCR. Если сведения расходятся или допускают несколько
 толкований, назови условие или задай уточняющий вопрос. Для вывода о причинах нужны соответствующие доказательства."""
@@ -623,7 +626,8 @@ def _run(sid, question, docs, history, trace, k, resume):
             # A previously missing input can be registered by a later search
             # on the very same page. Other input additions do not change this call.
             context_version = tuple(sorted({op.ref for op in operands if op.ref in input_register}))
-        signature = (action.model_dump_json(), context_version)
+        # Search variants are part of the same lookup, including on resumed turns.
+        signature = (action.model_dump_json(exclude={"formulations"}), context_version)
         titles = {Search: "Поиск в документах", ReadPage: "Чтение оригинала", CompareColumns: "Сравнение столбцов", Calculate: "Расчёт",
                   PythonAnalysis: "Анализ в Python", Finish: "Подготовка ответа"}
         title = next(label for cls, label in titles.items() if isinstance(action, cls))
@@ -656,7 +660,9 @@ def _run(sid, question, docs, history, trace, k, resume):
                     raise ValueError("Для каждой цели поиска нужен доступный документ D из каталога или all.")
                 groups = []
                 selected_count = 0
-                if action.targets:
+                numerical = bool(requirements.intersection({"plot", "computation"})) or any(
+                    t["tool"] in {"calculate", "python_analysis"} for t in remaining)
+                if len(action.targets) > 1 or (action.targets and numerical):
                     hits = []
                     for target_index, (alias, query) in enumerate(dict.fromkeys((t.document,t.query) for t in action.targets),1):
                         lookup = (alias,tuple(query_terms([query])))
@@ -680,23 +686,35 @@ def _run(sid, question, docs, history, trace, k, resume):
                     hits = list({h["number"]:h for h in hits}.values())
                     trace.update(key, detail="Сверяем найденные фрагменты с задачами поиска")
                 else:
-                    selected = retrieve(sid, action.query, history, names, sub, k, original_question)
+                    target = action.targets[0] if action.targets else None
+                    scope = names if target is None or target.document == "all" else {
+                        aliases[target.document].id: aliases[target.document].name}
+                    expansion = action.formulations.model_dump() if action.formulations is not None else None
+                    query = target.query if target else action.query
+                    selected = retrieve(sid, query, history, scope, sub, k, original_question,
+                                        **({"expansion": expansion} if expansion is not None else {}))
                     selected_count = len(selected)
                     if "plot" in requirements or any(t["tool"]=="python_analysis" for t in remaining):
                         hits = [research_source(ref,body) for ref,body in expand_pages(sid, selected)]
                         for doc_id in dict.fromkeys(h["document_id"] for h in hits):
                             groups.append((ids[doc_id],action.query,[h for h in hits if h["document_id"]==doc_id]))
+                    elif target:
+                        hits = [research_source(ref,body) for ref,body in expand_pages(sid, selected)]
                     else:
                         hits = [record({**ref, "text": body}) for ref, body in expand_pages(sid, selected)]
                 completed_searches[signature] = hits
                 result = summarize_searches(groups, sources, min(55,max(0,deadline-monotonic())),
-                                            numerical=bool(requirements.intersection({"plot","computation"}))) if groups else [{"ref": f"S{h['number']}", "document": ids[h["document_id"]], "page": h["page"],
-                           "section": h["section"], "text": h["text"],
+                                            numerical=numerical) if groups else [{"ref": f"S{h['number']}", "document": ids[h["document_id"]], "page": h["page"],
+                           "section": h["section"], "text": (
+                               numbered_lines(h["text"].splitlines(), query, limit=4200)
+                               if len(h["text"])>4200 and h.get("layout") else h["text"]),
                            **({"format": "Ячейки таблицы: строка | заголовки столбца | значение. "
-                                         "Цитируй нужную строку с заголовками дословно."} if h.get("table_row") else {})}
+                                         "Цитируй нужную строку с заголовками дословно."} if h.get("table_row") else
+                              {"format": "Текст в исходном расположении ячеек. Добавленные номера строк не входят в цитату."}
+                              if h.get("layout") else {})}
                           for h in hits]
                 trace.finish(key, f"Отобрано фрагментов: {selected_count} · источников в контексте: {len(hits)}",
-                             queries=[g[1] for g in groups] or [action.query], hits=hits,
+                             queries=[g[1] for g in groups] if groups else [query], hits=hits,
                              **({"evidence":[{"query":e["query"],"quotes":e["цитаты"]} for e in result]} if groups else {}))
             elif isinstance(action, CompareColumns):
                 trace.update(key, detail=f"{action.first} → {action.second} · стр. {action.page}", comparison=action.model_dump())
@@ -889,6 +907,7 @@ def _run(sid, question, docs, history, trace, k, resume):
                     "дополнительные пояснения, с указанной для него ссылкой. Проверь подписи и обозначения разделов, "
                     "строк и столбцов, единицы, периоды и результаты вычислений. Убедись, что направление сравнения "
                     "согласуется с числами, а выводы об эффективности или причинах следуют из измеренных показателей. "
+                    "При проверке перечней учитывай равенство чисел при разном написании и проверяй пропуски по самому тексту ответа. "
                     "Для подтверждённого ответа или обоснованного указания на недостающие данные верни correction: null. "
                     "При замечании запиши в correction одну короткую фразу с конкретным несоответствием и нужным исправлением."},
                     {"role": "user", "content": json.dumps(checks, ensure_ascii=False)}], review_type, max_tokens=700,

@@ -61,7 +61,13 @@ def check_fusion():
              patch.object(retrieval, "encode_texts", lambda queries:[[0.0] for _ in queries]), \
              patch.object(retrieval.reranker, "score_passages", return_value=([-4.5, 2.0], "cuda")):
             result = retrieval.retrieve("test","маяк",[],{"field":"Полевой журнал"},trace,1,"Откуда виден RX-17?")
+            planned_trace = retrieval.Trace(lambda event: None)
+            planned = retrieval.retrieve("test", "маяк", [], {"field":"Полевой журнал"}, planned_trace,
+                                         1, "Откуда виден RX-17?",
+                                         expansion={"queries":["огонь на побережье"],"terms":["огонь","ZZ-999"]})
         assert calls == [dict]
+        assert planned == result
+        assert planned_trace.steps["queries"]["queries"] == trace.steps["queries"]["queries"]
         lexical_group, = trace.steps["lexical"]["groups"]
         assert "rx-17" in lexical_group["terms"] and "zz-999" not in lexical_group["terms"]
         assert len(trace.steps["semantic"]["groups"]) == 2

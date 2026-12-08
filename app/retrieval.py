@@ -123,18 +123,23 @@ def _select_context(reranked, fused, candidates, k):
     return {key: chosen[key] for key in reranked if key in chosen}
 
 
-def retrieve(sid, question, history, names, trace, k, original_question=None, *, local_only=False):
-    trace.start("queries", "Поисковые формулировки", "Используем исходный вопрос" if local_only else "Подбираем варианты вопроса")
+def retrieve(sid, question, history, names, trace, k, original_question=None, *, local_only=False, expansion=None):
+    detail = "Используем исходный вопрос" if local_only else (
+        "Используем формулировки агента" if expansion is not None else "Подбираем варианты вопроса")
+    trace.start("queries", "Поисковые формулировки", detail)
     queries = [question]
     words = []
     try:
         all_fit = not local_only and passages.fits_result_limit(sid, names, min(k, SEARCH_K))
-        expansion = {} if local_only or all_fit else _model_json(
-            "Составь до двух коротких самостоятельных поисковых запросов по вопросу пользователя. "
-            "Выдели дословные цитаты, имена, предметные термины, числа и обозначения, полезные для поиска. "
-            "Сохраняй смысл, не придумывай значения. Верни только JSON с двумя массивами строк: queries и terms.",
-            {"предыдущие вопросы": [m.content[:512] for m in history if m.role == "user"][-2:],
-             "вопрос пользователя": original_question or question, "задача поиска": question}, 400, dict)
+        if local_only or all_fit:
+            expansion = {}
+        elif expansion is None:
+            expansion = _model_json(
+                "Составь до двух коротких самостоятельных поисковых запросов по вопросу пользователя. "
+                "Выдели дословные цитаты, имена, предметные термины, числа и обозначения, полезные для поиска. "
+                "Сохраняй смысл, не придумывай значения. Верни только JSON с двумя массивами строк: queries и terms.",
+                {"предыдущие вопросы": [m.content[:512] for m in history if m.role == "user"][-2:],
+                 "вопрос пользователя": original_question or question, "задача поиска": question}, 400, dict)
         alternatives, proposed = expansion.get("queries", []), expansion.get("terms", [])
         if not isinstance(alternatives, list) or not isinstance(proposed, list):
             raise ValueError("Expected query and term lists")
